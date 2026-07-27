@@ -1,0 +1,59 @@
+// =====================================================================
+// DISABLED — DO NOT RENAME BACK TO middleware.ts without a redirect fix.
+//
+// Why: next-intl middleware rewrites ``/`` → ``/zh-CN`` (even with
+// ``localePrefix: 'never'``) which 404s because the App Router tree
+// only has the root ``app/page.tsx`` and the ``app/(workspace)/*``
+// group — no ``app/[locale]/`` segment. Activating this file puts
+// the whole frontend into a rewrite-loop (``/`` → ``/zh-CN`` → ``/``).
+//
+// How to re-enable (when the team is ready for locale-prefixed
+// URLs, e.g. ``/en-US/tasks``):
+//
+//   1. Move ``app/page.tsx`` and ``app/(workspace)/*`` under
+//      ``app/[locale]/``.
+//   2. Rename this file back to ``middleware.ts``.
+//   3. Set ``localePrefix: 'as-needed'`` below.
+//
+// For now the i18n scaffolding in ``lib/i18n/`` (config + provider +
+// messages) is still usable for client-side locale switching via
+// the cookie set by ``useI18n().setLocale``.
+// =====================================================================
+
+/* The original middleware code is preserved below for reference but
+   the import is commented out so this file has zero side-effects
+   even if a future Next.js build scans it.
+
+import createMiddleware from 'next-intl/middleware';
+
+import { defaultLocale, locales } from './lib/i18n/config';
+
+/**
+ * T153 / Phase 10: i18n middleware.
+ *
+ * Resolves the active locale per request based on (in priority order):
+ *   1. ``Accept-Language`` header
+ *   2. ``craftink-locale`` cookie (set by the client provider when
+ *      the user toggles language)
+ *   3. The default locale (``zh-CN``).
+ *
+ * The middleware does NOT rewrite paths to ``/zh-CN/...`` — we want
+ * URL stability for the MVP so deep links from docs / chat keep
+ * working. We only inject the locale into a request header that the
+ * server helpers read.
+ *
+ * If the team later wants locale-prefixed URLs (e.g. ``/en-US/tasks``),
+ * swap ``localePrefix: 'never'`` for ``'as-needed'`` here and the
+ * matcher will rewrite accordingly.
+ */
+export default createMiddleware({
+  locales,
+  defaultLocale,
+  localePrefix: 'never',
+  localeDetection: true,
+});
+
+export const config = {
+  // Skip Next.js internals + static files.
+  matcher: ['/((?!api|_next|.*\\..*).*)'],
+};

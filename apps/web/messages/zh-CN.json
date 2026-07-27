@@ -1,0 +1,95 @@
+{
+  "app": {
+    "title": "墨匠 · CraftInk",
+    "description": "AI 驱动的文章创作工作台"
+  },
+  "common": {
+    "loading": "加载中…",
+    "save": "保存",
+    "cancel": "取消",
+    "confirm": "确认",
+    "delete": "删除",
+    "edit": "编辑",
+    "create": "新建",
+    "search": "搜索",
+    "refresh": "刷新",
+    "back": "返回",
+    "yes": "是",
+    "no": "否",
+    "empty": "暂无数据",
+    "error": "出错了，请稍后再试"
+  },
+  "tasks": {
+    "title": "任务工作台",
+    "create": "新建任务",
+    "noTasks": "暂无任务，点击右上角创建",
+    "status": {
+      "QUEUED": "排队中",
+      "RUNNING": "运行中",
+      "REFLECTING": "反思中",
+      "WAITING_REVIEW": "等待审核",
+      "COMPLETED": "已完成",
+      "FAILED": "失败",
+      "CANCELLED": "已取消"
+    }
+  },
+  "styles": {
+    "title": "文风库",
+    "create": "新建文风",
+    "noStyles": "暂无文风"
+  },
+  "knowledge": {
+    "title": "知识库",
+    "upload": "上传材料",
+    "noMaterials": "知识库为空"
+  },
+  "review": {
+    "title": "审核中心",
+    "approve": "通过",
+    "requestRework": "申请返工",
+    "noPending": "暂无待审核文章"
+  },
+  "llm": {
+    "title": "LLM 服务商",
+    "addProvider": "添加服务商",
+    "testConnection": "测试连通性",
+    "connectionOk": "连通正常",
+    "connectionFailed": "连通失败",
+    "apiKeyMasked": "已保存（脱敏显示）"
+  },
+  "prompts": {
+    "title": "提示词配置",
+    "subtitle": "当前阶段可编辑 6 个物理 key(对应 5 条提示词 + 1 个 JSON Schema 描述)。保存后同进程立即生效;其它 worker 进程需要重启才能看到新值。",
+    "saveSuccess": "已保存,同进程即时生效",
+    "restoreSuccess": "已恢复默认值",
+    "advancedConfirm": "我已了解此修改会影响 LLM 工具定义",
+    "advancedAckRequired": "此修改属于高级风险操作,请勾选确认后再保存",
+    "drawer": {
+      "restore": "恢复默认",
+      "viewDefault": "查看默认值(只读)"
+    },
+    "categories": {
+      "static": "静态",
+      "template": "模板"
+    },
+    "risks": {
+      "safe": "安全",
+      "moderate": "中等",
+      "advanced": "高级"
+    },
+    "columns": {
+      "key": "Key",
+      "description": "描述",
+      "risk": "风险",
+      "updatedAt": "上次更新",
+      "actions": "操作"
+    }
+  },
+  "errors": {
+    "network": "网络异常，请检查连接",
+    "unauthorized": "未登录或登录已过期",
+    "forbidden": "无权访问",
+    "notFound": "资源不存在",
+    "validation": "请求参数有误"
+  }
+}

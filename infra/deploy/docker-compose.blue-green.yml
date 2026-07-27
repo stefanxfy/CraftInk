@@ -1,0 +1,172 @@
+# T156 / Phase 10: blue-green deploy compose.
+#
+# Runs two side-by-side app stacks — "blue" (current prod) and
+# "green" (the candidate release). A single upstream proxy
+# (``nginx-blue-green``) toggles between them via a config flag
+# (``ACTIVE_POOL=blue|green``). The deploy flow is:
+#
+#   1. Bring up green with the new image tag.
+#   2. Wait for ``/health`` to pass on green.
+#   3. Run smoke tests (T159 regression spec) against green's
+#      internal port.
+#   4. Flip ``ACTIVE_POOL=green`` and reload nginx.
+#   5. Keep blue running for N minutes so a rollback is one env flip
+#      away.
+#
+# Why not Kubernetes / Nomad? The MVP target is 1-3 nodes, single
+# region. Adding k8s would be more YAML than app code. When the
+# platform team is ready to graduate, this file is the source of
+# truth for what the workload *looks* like.
+#
+# Usage::
+#
+#     # Initial bring-up — both pools + the proxy.
+#     docker compose \
+#       -f infra/docker-compose.yml \
+#       -f infra/deploy/docker-compose.blue-green.yml up -d
+#
+#     # Deploy a new release to the *inactive* pool.
+#     ACTIVE_POOL=blue  # or green — whichever is currently NOT live
+#     API_IMAGE_TAG=v0.2.0 docker compose \
+#       -f infra/docker-compose.yml \
+#       -f infra/deploy/docker-compose.blue-green.yml up -d api-green worker-green web-green
+#
+#     # Promote.
+#     ACTIVE_POOL=green docker compose \
+#       -f infra/docker-compose.yml \
+#       -f infra/deploy/docker-compose.blue-green.yml up -d nginx-blue-green
+#
+# Rollback is the same one-liner with ``ACTIVE_POOL=blue``.
+
+x-api-base: &api-base
+  image: ghcr.io/your-org/craftink-api:${API_IMAGE_TAG:-latest}
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    minio:
+      condition: service_healthy
+  environment: &api-env
+    DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/craftink
+    REDIS_URL: redis://redis:6379/0
+    MINIO_ENDPOINT: minio:9000
+    MINIO_ACCESS_KEY: craftink
+    MINIO_SECRET_KEY: craftink123
+    MINIO_BUCKET: craftink
+    ENV: production
+    API_KEY_ENCRYPTION_KEK: ${API_KEY_ENCRYPTION_KEK:?set in .env or shell}
+    CORS_ORIGINS: ${CORS_ORIGINS:-https://app.example.com}
+
+x-web-base: &web-base
+  image: ghcr.io/your-org/craftink-web:${WEB_IMAGE_TAG:-latest}
+  restart: unless-stopped
+  environment: &web-env
+    NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://api-blue:8000}
+    NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:-ws://api-blue:8000}
+
+services:
+  # ------------------------------------------------------------------
+  # BLUE pool — currently live (or will be after the first deploy).
+  # ------------------------------------------------------------------
+
+  api-blue:
+    <<: *api-base
+    container_name: craftink-api-blue
+    ports:
+      - "8001:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  worker-blue:
+    image: ghcr.io/your-org/craftink-api:${API_IMAGE_TAG:-latest}
+    container_name: craftink-worker-blue
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["celery", "-A", "app.infrastructure.celery.app:celery_app", "worker", "--loglevel=info", "--concurrency=2", "-Q", "blue"]
+    environment:
+      <<: *api-env
+      CELERY_QUEUE: blue
+
+  web-blue:
+    <<: *web-base
+    container_name: craftink-web-blue
+    ports:
+      - "3001:3000"
+    environment:
+      <<: *web-env
+      NEXT_PUBLIC_API_BASE_URL: http://api-blue:8000
+      NEXT_PUBLIC_WS_URL: ws://api-blue:8000
+
+  # ------------------------------------------------------------------
+  # GREEN pool — staging / candidate.
+  # ------------------------------------------------------------------
+
+  api-green:
+    <<: *api-base
+    container_name: craftink-api-green
+    ports:
+      - "8002:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  worker-green:
+    image: ghcr.io/your-org/craftink-api:${API_IMAGE_TAG:-latest}
+    container_name: craftink-worker-green
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["celery", "-A", "app.infrastructure.celery.app:celery_app", "worker", "--loglevel=info", "--concurrency=2", "-Q", "green"]
+    environment:
+      <<: *api-env
+      CELERY_QUEUE: green
+
+  web-green:
+    <<: *web-base
+    container_name: craftink-web-green
+    ports:
+      - "3002:3000"
+    environment:
+      <<: *web-env
+      NEXT_PUBLIC_API_BASE_URL: http://api-green:8000
+      NEXT_PUBLIC_WS_URL: ws://api-green:8000
+
+  # ------------------------------------------------------------------
+  # Edge proxy — toggles blue vs green via ACTIVE_POOL env.
+  # ------------------------------------------------------------------
+
+  nginx-blue-green:
+    image: nginx:1.27-alpine
+    container_name: craftink-nginx
+    restart: unless-stopped
+    depends_on:
+      - api-blue
+      - api-green
+      - web-blue
+      - web-green
+    environment:
+      ACTIVE_POOL: ${ACTIVE_POOL:-blue}
+    volumes:
+      - ./nginx-blue-green.conf.template:/etc/nginx/templates/nginx.conf.template:ro
+    ports:
+      - "80:80"
+      - "443:443"
+    command: >
+      /bin/sh -c "
+        envsubst '$$ACTIVE_POOL' < /etc/nginx/templates/nginx.conf.template > /etc/nginx/nginx.conf &&
+        nginx -g 'daemon off;'
+      "

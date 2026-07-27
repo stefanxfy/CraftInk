@@ -1,0 +1,95 @@
+{
+  "app": {
+    "title": "CraftInk",
+    "description": "An AI-powered article creation studio."
+  },
+  "common": {
+    "loading": "Loading…",
+    "save": "Save",
+    "cancel": "Cancel",
+    "confirm": "Confirm",
+    "delete": "Delete",
+    "edit": "Edit",
+    "create": "New",
+    "search": "Search",
+    "refresh": "Refresh",
+    "back": "Back",
+    "yes": "Yes",
+    "no": "No",
+    "empty": "No data yet",
+    "error": "Something went wrong, please retry"
+  },
+  "tasks": {
+    "title": "Tasks",
+    "create": "New task",
+    "noTasks": "No tasks yet. Click the button to create one.",
+    "status": {
+      "QUEUED": "Queued",
+      "RUNNING": "Running",
+      "REFLECTING": "Reflecting",
+      "WAITING_REVIEW": "Waiting review",
+      "COMPLETED": "Completed",
+      "FAILED": "Failed",
+      "CANCELLED": "Cancelled"
+    }
+  },
+  "styles": {
+    "title": "Writing styles",
+    "create": "New style",
+    "noStyles": "No styles yet"
+  },
+  "knowledge": {
+    "title": "Knowledge base",
+    "upload": "Upload material",
+    "noMaterials": "Knowledge base is empty"
+  },
+  "review": {
+    "title": "Review center",
+    "approve": "Approve",
+    "requestRework": "Request rework",
+    "noPending": "No articles pending review"
+  },
+  "llm": {
+    "title": "LLM providers",
+    "addProvider": "Add provider",
+    "testConnection": "Test connection",
+    "connectionOk": "Connection OK",
+    "connectionFailed": "Connection failed",
+    "apiKeyMasked": "Saved (masked)"
+  },
+  "prompts": {
+    "title": "Prompt configuration",
+    "subtitle": "6 admin-editable prompt keys at this stage (5 prompt texts + 1 JSON Schema description). Edits apply in-process immediately; other worker processes need a restart to pick them up.",
+    "saveSuccess": "Saved — takes effect in this process immediately",
+    "restoreSuccess": "Default restored",
+    "advancedConfirm": "I understand this change will affect the LLM tool definition",
+    "advancedAckRequired": "This is a high-risk edit. Please tick the confirmation before saving.",
+    "drawer": {
+      "restore": "Restore default",
+      "viewDefault": "View default (read-only)"
+    },
+    "categories": {
+      "static": "Static",
+      "template": "Template"
+    },
+    "risks": {
+      "safe": "Safe",
+      "moderate": "Moderate",
+      "advanced": "Advanced"
+    },
+    "columns": {
+      "key": "Key",
+      "description": "Description",
+      "risk": "Risk",
+      "updatedAt": "Last updated",
+      "actions": "Actions"
+    }
+  },
+  "errors": {
+    "network": "Network error",
+    "unauthorized": "Not signed in or session expired",
+    "forbidden": "Forbidden",
+    "notFound": "Not found",
+    "validation": "Validation failed"
+  }
+}

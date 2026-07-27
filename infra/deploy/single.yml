@@ -1,0 +1,74 @@
+# T156 / Phase 10: single-instance deploy compose.
+#
+# Targets the staging / single-tenant environment where one api +
+# one worker + one web replica is enough. For HA / production use
+# the blue-green variant in ``docker-compose.blue-green.yml``.
+#
+# Usage:
+#
+#     docker compose -f infra/docker-compose.yml -f infra/deploy/single.yml up -d
+#
+# The split into two files lets ops keep the **infra** stack (DB /
+# Redis / MinIO) on a slower release cadence while iterating the
+# **app** stack (api / worker / web) freely.
+
+services:
+  api:
+    image: ghcr.io/your-org/craftink-api:${API_IMAGE_TAG:-latest}
+    container_name: craftink-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/craftink
+      REDIS_URL: redis://redis:6379/0
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: craftink
+      MINIO_SECRET_KEY: craftink123
+      MINIO_BUCKET: craftink
+      ENV: production
+      API_KEY_ENCRYPTION_KEK: ${API_KEY_ENCRYPTION_KEK:?set in .env or shell}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://app.example.com}
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  worker:
+    image: ghcr.io/your-org/craftink-api:${API_IMAGE_TAG:-latest}
+    container_name: craftink-worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["celery", "-A", "app.infrastructure.celery.app:celery_app", "worker", "--loglevel=info", "--concurrency=2"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/craftink
+      REDIS_URL: redis://redis:6379/0
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: craftink
+      MINIO_SECRET_KEY: craftink123
+      ENV: production
+
+  web:
+    image: ghcr.io/your-org/craftink-web:${WEB_IMAGE_TAG:-latest}
+    container_name: craftink-web
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
+      NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:-ws://localhost:8000}
+    ports:
+      - "3000:3000"

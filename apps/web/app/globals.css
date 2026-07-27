@@ -1,0 +1,176 @@
+/* 「墨·工」 base styles — paper + ink + cinnabar palette.
+   Keep variables here so other components stay quiet. */
+:root {
+  --color-paper: #f7f5f0;
+  --color-paper-soft: #efeae0;
+  --color-ink: #1f1b16;
+  --color-ink-soft: #4f463c;
+  --color-cinnabar: #b6553a;
+  --color-cinnabar-soft: #d2785a;
+  --color-jade: #5b8a72;
+  --color-line: #d9d2c2;
+  --font-display: 'Noto Serif SC', 'Source Han Serif SC', 'STZhongsong', serif;
+  --font-body: 'PingFang SC', 'Inter', 'Helvetica Neue', system-ui, sans-serif;
+
+  color-scheme: light;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--color-paper);
+  color: var(--color-ink);
+  font-family: var(--font-body);
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  font-family: var(--font-display);
+  color: var(--color-ink);
+  letter-spacing: 0.04em;
+}
+
+a {
+  color: var(--color-cinnabar);
+  text-decoration: none;
+}
+
+a:hover {
+  color: var(--color-cinnabar-soft);
+}
+
+.app-shell {
+  display: grid;
+  grid-template-columns: 240px 1fr;
+  grid-template-rows: 56px 1fr;
+  min-height: 100vh;
+}
+
+.app-shell__topbar {
+  grid-column: 1 / span 2;
+}
+
+.app-shell__sidebar {
+  border-right: 1px solid var(--color-line);
+  background: var(--color-paper-soft);
+}
+
+.app-shell__main {
+  padding: 24px 32px;
+  background: var(--color-paper);
+}
+
+/* ---- Cherry Markdown 阅读器与「墨·工」主题融合 ----
+   Cherry previewOnly 默认带纯白底 + 自有字体；此处让外层容器透明、正
+   文/标题沿用墨·工字体，预览区保留 Cherry 自带背景（默认白/暗黑深
+   灰）让主题切换**真正生效** —— 此前的 `background: transparent` 覆
+   盖把 Cherry `--base-previewer-bg` 干掉了，导致切暗黑仍然全白。选择
+   器兼容 Cherry 0.11 的多种 class 写法（带/不带 BEM `__`）。*/
+
+.cherry-markdown-viewer {
+  /* 文章区作为容器铺满 Card body；不抢 Cherry 自身的预览背景，由
+     预览区承担「容器」视觉（border + bg + padding）。这样暗黑主题
+     切到 .cherry.theme__dark 时，整个预览区会随 `--base-previewer-bg`
+     一起变深，不会再出现「内容浮在白底上」的问题。 */
+  width: 100%;
+  display: block;
+}
+.cherry-markdown-viewer .cherry {
+  background: transparent;
+  border: none;
+  /* Cherry 自带 box-shadow: var(--shadow-md) 在 previewOnly 无工具栏时
+     显得突兀；这里去掉，让预览区边框承担容器视觉。 */
+  box-shadow: none;
+  font-family: var(--font-body);
+  font-size: 15px;
+  line-height: 1.85;
+  /* 文字色不再硬编码 --color-ink —— 默认主题下跟随预览区背景，但暗
+     黑主题下 Cherry 会把 --base-font-color 切成 oc-gray-4（浅灰），
+     这里继承即可。 */
+  color: inherit;
+}
+/* previewOnly + showToolbar:false 已隐藏编辑器/工具栏；此处防御性兜底 */
+.cherry-markdown-viewer .cherry .cherry-toolbar,
+.cherry-markdown-viewer .cherry .cherry__toolbar,
+.cherry-markdown-viewer .cherry .cherry-editor,
+.cherry-markdown-viewer .cherry .cherry__editor {
+  display: none !important;
+}
+/* 预览区铺满、保留 Cherry 自带背景（让主题切换生效）。Cherry 默认
+   width:50%（编辑器/预览分割）+ padding:20px 45px 20px 20px + 左
+   border-left 拖拽线 —— 全是 split layout 残留，previewOnly 模式下
+   一律覆盖掉。圆角 + 细边框给文章区一个清晰的容器视觉。 */
+.cherry-markdown-viewer .cherry .cherry-previewer,
+.cherry-markdown-viewer .cherry .cherry__previewer {
+  width: 100%;
+  padding: 24px 32px;
+  border: 1px solid var(--color-line);
+  border-radius: 6px;
+  box-sizing: border-box;
+  min-height: 200px;
+  /* 不再 background:transparent —— 留出 Cherry 自带 --base-previewer-bg
+     生效空间（默认白、暗灰黑/深海#1f2c39 等）。 */
+}
+/* 默认主题下让预览区背景融入「墨·工」米黄底，避免白底过于刺眼；
+   其他 7 个主题保留 Cherry 自带背景（即主题各自的 --base-previewer-bg）。 */
+.cherry-markdown-viewer .cherry.theme__default .cherry-previewer,
+.cherry-markdown-viewer .cherry.theme__default .cherry__previewer {
+  background-color: var(--color-paper);
+  border-color: var(--color-line);
+}
+/* 标题用 display 衬线，与全局 h1-h4 一致；不硬编码颜色，交给主题 */
+.cherry-markdown-viewer .cherry h1,
+.cherry-markdown-viewer .cherry h2,
+.cherry-markdown-viewer .cherry h3,
+.cherry-markdown-viewer .cherry h4 {
+  font-family: var(--font-display);
+  letter-spacing: 0.04em;
+}
+/* 代码块浅边框 + 米黄软底（高亮色由 Cherry 内置 highlight 提供） */
+.cherry-markdown-viewer .cherry pre,
+.cherry-markdown-viewer .cherry .cherry-code-block {
+  background: var(--color-paper-soft);
+  border: 1px solid var(--color-line);
+  border-radius: 4px;
+}
+/* 暗黑主题下代码块用半透明白底色 + 半透明白边，融入暗灰预览区 */
+.cherry-markdown-viewer .cherry.theme__dark pre,
+.cherry-markdown-viewer .cherry.theme__dark .cherry-code-block {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+/* 其他深色主题（深海/沉稳/热情等）同样用半透明白，保持一致 */
+.cherry-markdown-viewer .cherry.theme__abyss pre,
+.cherry-markdown-viewer .cherry.theme__abyss .cherry-code-block,
+.cherry-markdown-viewer .cherry.theme__gray pre,
+.cherry-markdown-viewer .cherry.theme__gray .cherry-code-block,
+.cherry-markdown-viewer .cherry.theme__red pre,
+.cherry-markdown-viewer .cherry.theme__red .cherry-code-block,
+.cherry-markdown-viewer .cherry.theme__violet pre,
+.cherry-markdown-viewer .cherry.theme__violet .cherry-code-block,
+.cherry-markdown-viewer .cherry.theme__blue pre,
+.cherry-markdown-viewer .cherry.theme__blue .cherry-code-block,
+.cherry-markdown-viewer .cherry.theme__green pre,
+.cherry-markdown-viewer .cherry.theme__green .cherry-code-block {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+/* Mermaid 图居中、留白 */
+.cherry-markdown-viewer .cherry .cherry-embed-mermaid,
+.cherry-markdown-viewer .cherry svg[id^='mermaid'] {
+  display: block;
+  margin: 12px auto;
+}

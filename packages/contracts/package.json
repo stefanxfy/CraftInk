@@ -1,0 +1,16 @@
+{
+  "name": "@craftink/contracts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json --emitDeclarationOnly false",
+    "type-check": "tsc --noEmit",
+    "sync": "bash scripts/sync.sh"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.0"
+  }
+}

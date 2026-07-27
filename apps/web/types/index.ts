@@ -1,0 +1,398 @@
+/** Wire-format DTOs mirror OpenAPI types under packages/contracts. */
+import type { ReactElement } from 'react';
+
+export type TaskStatus =
+  | 'DRAFT'
+  | 'QUEUED'
+  | 'RUNNING'
+  | 'REFLECTING'
+  | 'WAITING_REVIEW'
+  | 'REWORKING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'CANCELLED';
+
+export type TaskRunStatus = 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
+
+export type ArticleVersionStatus = 'DRAFT' | 'WAITING_REVIEW' | 'COMPLETED' | 'DISCARDED';
+
+export type ReviewDecision = 'APPROVE' | 'REQUEST_REWORK';
+
+export type MaterialType = 'MARKDOWN' | 'WEB' | 'PROJECT';
+
+export type MaterialStatus = 'IMPORTING' | 'READY' | 'FAILED' | 'ARCHIVED';
+
+export type LlmPresetKey = 'MINIMAX' | 'GLM' | 'CUSTOM';
+
+export interface PagedResult<T> {
+  data: T[];
+  meta?: { total: number; page: number; page_size: number };
+}
+
+export interface TaskSummary {
+  id: string;
+  topic: string;
+  status: TaskStatus;
+  updated_at: string;
+}
+
+export interface TaskRunSnapshot {
+  id: string;
+  run_index: number;
+  status: TaskRunStatus;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface ArticleVersionSnapshot {
+  id: string;
+  version_index: number;
+  status: ArticleVersionStatus;
+}
+
+export interface TaskUsageBreakdownRow {
+  run_id: string;
+  run_index: number;
+  started_at: string | null;
+  finished_at: string | null;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  elapsed_ms: number;
+}
+
+export interface TaskUsage {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  elapsed_ms: number;
+  runs_with_metrics: number;
+  breakdown: TaskUsageBreakdownRow[];
+}
+
+export interface TaskDetail {
+  id: string;
+  topic: string;
+  status: TaskStatus;
+  max_reflection_rounds: number;
+  style_id: string | null;
+  llm_provider_config_id: string | null;
+  web_search_enabled: boolean;
+  /** ReAct 分段生成开关 (true=draft/rewrite 逐段生成 + 逐段 WS 流式推送)。
+   *  缺省 undefined/false (一次性整篇) 兼容旧任务。 */
+  paragraph_mode?: boolean;
+  /** 创作指引(可选用户提示词, 后端 writing_guidance)。未填为 null。 */
+  writing_guidance: string | null;
+  selected_material_ids: string[];
+  latest_run: TaskRunSnapshot | null;
+  latest_version: ArticleVersionSnapshot | null;
+  /** FR-020 / SC-009 — aggregated token + latency usage across runs.
+   *  Populated by UsageAggregationService on the backend; absent on older
+   *  rows before US4. */
+  usage?: TaskUsage;
+}
+
+export interface CreateTaskInput {
+  topic: string;
+  max_reflection_rounds?: number;
+  web_search_enabled?: boolean;
+  use_knowledge_base?: boolean;
+  selected_material_ids?: string[];
+  /** ReAct 分段生成开关 (true=逐段流式, false=一次性整篇)。 */
+  paragraph_mode?: boolean;
+  /** 创作指引(可选, <=200 字, 平行于写作风格拼进 system prompt)。 */
+  writing_guidance?: string;
+  style_id: string;
+  llm_provider_config_id: string;
+}
+
+export interface ParagraphDto {
+  id: string;
+  paragraph_id: string;
+  ordinal: number;
+  content_md: string;
+}
+
+export interface ReviewInput {
+  score: number;
+  comment?: string;
+  rating_detail?: { factuality: number; style_match: number; readability: number };
+  decision?: ReviewDecision;
+  rework_suggestion?: string;
+  requested_reflection_rounds?: number;
+}
+
+export interface WritingStyle {
+  id: string;
+  name: string;
+  description: string;
+  owner_id: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StyleDetail extends WritingStyle {}
+
+export interface CreateStyleInput {
+  name: string;
+  description?: string;
+  owner_id?: string;
+}
+
+export interface UpdateStyleInput {
+  name?: string;
+  description?: string;
+}
+
+export interface ExtractStyleInput {
+  name?: string;
+  /** Knowledge-base material ids; backend resolves each to its chunks. */
+  material_ids: string[];
+  user_hint?: string;
+  owner_id?: string;
+  /** Optional LLM provider override. When omitted, backend uses
+   *  `LlmProviderFactory.create_default` (first active by created_at). */
+  provider_id?: string;
+  /** Tri-state GLM-family thinking toggle. Omitted when no provider is
+   *  chosen (model default); true/false forces enabled/disabled. */
+  enable_thinking?: boolean;
+}
+
+export interface ExtractStyleResponse {
+  suggested_name: string;
+  description: string;
+}
+
+export interface MaterialDto {
+  id: string;
+  name: string;
+  material_type: MaterialType;
+  directory_id?: string | null;
+  status: MaterialStatus;
+  tags: string[];
+  retry_count: number;
+  import_error?: Record<string, unknown> | null;
+  /** Populated when this material was created via article → knowledge transfer. */
+  source_task_id?: string | null;
+  /** Number of chunks the material has been split into (0 while IMPORTING). */
+  chunk_count?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MaterialChunkDto {
+  id: string;
+  material_id: string;
+  ordinal: number;
+  content_md: string;
+  token_count: number;
+}
+
+/** US5 / T116 / FR-013 — one round of LLM self-evaluation. Field shape
+ *  matches the backend route at ``/v1/article-versions/{id}/reflection-rounds``.
+ *  The backend already filters CoT/tool-chain raw text via redaction; the
+ *  ``lib/llm/reflection.ts`` bridge is a defense-in-depth backstop for
+ *  stale or malformed rows. */
+export interface ReflectionRoundDto {
+  id: string;
+  run_id: string;
+  round_index: number;
+  article_version_id: string;
+  issues: string[];
+  suggestions: string[];
+  rewrite_summary: string;
+  /** 0..100; ``null`` when the LLM did not return a numeric score. */
+  ai_score: number | null;
+  reflection_summary: string;
+  created_at: string;
+}
+
+/** Stage timeline — refresh-resilient per-actor progress for a run (2026-07).
+ *  Matches backend ``GET /v1/tasks/{id}/runs/{runId}/stages``. The
+ *  ``reasoning_content`` field carries the model's CoT verbatim — single-user
+ *  project, user decision 2026-07 (no redaction on this path: it arrives via
+ *  REST, not the WS event surface the redact layer guards). */
+export type StageType = 'DRAFT' | 'REFLECT' | 'REWRITE' | 'REVIEW' | 'REVIEWED';
+export type StageStatus = 'RUNNING' | 'COMPLETED' | 'FAILED' | 'SKIPPED';
+
+export interface StageDto {
+  id: string;
+  run_id: string;
+  task_id: string;
+  stage_key: string;
+  stage_type: StageType;
+  status: StageStatus;
+  round_index: number | null;
+  /** Model CoT, verbatim — NOT redacted (single-user project). */
+  reasoning_content: string | null;
+  result_summary: Record<string, unknown>;
+  article_version_id: string | null;
+  reflection_round_id: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  elapsed_ms: number | null;
+  created_at: string | null;
+}
+
+export interface ImportMarkdownInput {
+  name: string;
+  directory_id?: string | null;
+  tags?: string[];
+  markdown: string;
+}
+
+export interface ImportWebInput {
+  name: string;
+  directory_id?: string | null;
+  tags?: string[];
+  source_url: string;
+  allow_private_network?: boolean;
+}
+
+export interface ImportProjectInput {
+  name: string;
+  directory_id?: string | null;
+  tags?: string[];
+  /** A File or Blob from the browser upload control. */
+  file: File;
+}
+
+export interface MaterialSearchFilters {
+  keyword?: string;
+  tags?: string[];
+  directory_id?: string;
+  status?: MaterialStatus;
+  limit?: number;
+  offset?: number;
+}
+
+export interface TransferArticleInput {
+  material_name: string;
+  directory_id?: string | null;
+  tags?: string[];
+  conflict_policy?: 'reject' | 'replace' | 'rename';
+}
+
+export interface DirectoryDto {
+  id: string;
+  name: string;
+  parent_id?: string | null;
+  path: string;
+}
+
+export interface CreateDirectoryInput {
+  name: string;
+  parent_id?: string | null;
+}
+
+export interface LlmProviderDto {
+  id: string;
+  display_name: string;
+  preset_key?: LlmPresetKey | null;
+  base_url: string;
+  model_name: string;
+  temperature: number;
+  max_tokens: number;
+  timeout_seconds: number;
+  allow_private_network: boolean;
+  is_active: boolean;
+  last_connected_at?: string | null;
+  api_key_masked: string;
+}
+
+export interface CreateLlmProviderInput {
+  display_name: string;
+  preset_key?: LlmPresetKey;
+  base_url: string;
+  api_key: string;
+  model_name: string;
+  temperature?: number;
+  max_tokens?: number;
+  timeout_seconds?: number;
+  allow_private_network?: boolean;
+}
+
+/** PATCH /llm-providers/{id} — all fields optional. `preset_key` is not
+ *  editable server-side (see UpdateProviderBody); omit `api_key` to keep the
+ *  existing encrypted key. */
+export interface UpdateLlmProviderInput {
+  display_name?: string;
+  base_url?: string;
+  api_key?: string;
+  model_name?: string;
+  temperature?: number;
+  max_tokens?: number;
+  timeout_seconds?: number;
+  allow_private_network?: boolean;
+  is_active?: boolean;
+}
+
+// ---------- Web search providers ----------
+
+export type WebSearchPresetKey = 'BOCHA' | 'TAVILY';
+
+export interface WebSearchProviderDto {
+  id: string;
+  display_name: string;
+  preset_key?: WebSearchPresetKey | null;
+  base_url: string;
+  count_default: number;
+  timeout_seconds: number;
+  freshness?: string | null;
+  is_active: boolean;
+  priority: number;
+  last_connected_at?: string | null;
+  api_key_masked: string;
+}
+
+export interface CreateWebSearchProviderInput {
+  display_name: string;
+  preset_key?: WebSearchPresetKey;
+  base_url?: string;
+  api_key: string;
+  count_default?: number;
+  timeout_seconds?: number;
+  freshness?: string | null;
+  is_active?: boolean;
+  priority?: number;
+}
+
+/** PATCH /web-search-providers/{id} — all fields optional. Omit `api_key` to
+ *  keep the existing encrypted key. */
+export interface UpdateWebSearchProviderInput {
+  display_name?: string;
+  base_url?: string;
+  api_key?: string;
+  count_default?: number;
+  timeout_seconds?: number;
+  freshness?: string | null;
+  is_active?: boolean;
+  priority?: number;
+}
+
+export interface TaskEventEnvelope {
+  event_id: string;
+  task_id: string;
+  run_id: string | null;
+  type: string;
+  sequence: number;
+  occurred_at: string;
+  payload: Record<string, unknown>;
+}
+
+export interface ApiErrorShape {
+  code: string;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
+// Re-export AntD ReactElement type for theme tokens consumers.
+export type { ReactElement };
+
+// Settings → 提示词配置
+export type {
+  PromptDetail,
+  PromptRiskLevel,
+  PromptSummary,
+  UpdatePromptInput,
+} from './prompts';

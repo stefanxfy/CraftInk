@@ -1,0 +1,94 @@
+# ---------- 通用 ----------
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.tmp
+*.bak
+*.orig
+.idea/
+.vscode/
+!.vscode/settings.json
+!.vscode/launch.json
+!.vscode/extensions.json
+.history/
+*.log
+*.log.*
+
+# ---------- 环境 ----------
+.env
+.env.local
+.env.*.local
+.envrc
+
+# ---------- Node / Next.js / pnpm ----------
+node_modules/
+.next/
+.nuxt/
+out/
+build/
+dist/
+.turbo/
+.parcel-cache/
+.cache/
+coverage/
+*.tsbuildinfo
+.eslintcache
+.stylelintcache
+
+# ---------- Python / FastAPI / Celery ----------
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.venv/
+venv/
+env/
+.eggs/
+*.egg-info/
+*.egg
+dist/
+build/
+htmlcov/
+.coverage
+.coverage.*
+.coverage-aggregator/
+
+# ---------- PostgreSQL / pgvector ----------
+*.sql.gz
+.pg-data/
+
+# ---------- Redis / Celery ----------
+celerybeat-schedule
+celerybeat-schedule.*
+
+# ---------- 对象存储（本地） ----------
+.minio-data/
+
+# ---------- Prometheus / Grafana ----------
+infra/prometheus/data/
+infra/grafana/data/
+
+# ---------- 测试产物 ----------
+playwright-report/
+test-results/
+playwright/.cache/
+.turbo
+
+# ---------- 备份 ----------
+infra/scripts/backup/*.tar.gz
+infra/scripts/backup/*.dump
+
+# ---------- 项目级（保留占位） ----------
+.specify/feature.json.tmp
+# Added by code-review-graph
+.code-review-graph/
+.claude/
+.serena/
+.specify/
+.mcp.json

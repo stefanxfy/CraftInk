@@ -1,0 +1,115 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "craftink-api"
+version = "0.1.0"
+description = "CraftInk API — FastAPI + LangGraph + Celery backend"
+requires-python = ">=3.11"
+authors = [{ name = "CraftInk Team" }]
+readme = "README.md"
+dependencies = [
+  # Web / ASGI
+  "fastapi>=0.115.0",
+  "uvicorn[standard]>=0.32.0",
+  "python-multipart>=0.0.12",
+  # Validation & Settings
+  "pydantic>=2.9.2",
+  "pydantic-settings>=2.5.2",
+  "pydantic-extra-types>=2.8.0",
+  # Persistence
+  "sqlmodel>=0.0.22",
+  "sqlalchemy[asyncio]>=2.0.35",
+  "alembic>=1.13.3",
+  "asyncpg>=0.29.0",
+  "psycopg2-binary>=2.9.9",
+  "pgvector>=0.3.6",
+  # Task scheduling
+  "celery[redis]>=5.4.0",
+  "redis>=5.1.1",
+  "kombu>=5.4.0",
+  # LLM / Agent
+  "langgraph>=0.2.20",
+  "langchain-core>=0.3.0",
+  "langchain-openai>=0.2.0",
+  "langchain-anthropic>=0.2.0",
+  "openai>=1.54.0",
+  "anthropic>=0.36.0",
+  # Utilities
+  "httpx>=0.27.2",
+  "curl-cffi>=0.7.1",
+  "tenacity>=9.0.0",
+  # HTML→Markdown extraction — trafilatura 2.1.0 strips headings/bold/code
+  # even with include_formatting=True, so we replaced it with markdownify.
+  "markdownify>=0.13.0",
+  "beautifulsoup4>=4.12.0",
+  "lxml>=5.0.0",
+  "markdown>=3.7",
+  "python-magic>=0.4.27",
+  "pyyaml>=6.0.2",
+  "cryptography>=43.0.1",
+  "loguru>=0.7.2",
+  "prometheus-client>=0.21.0",
+  "python-jose[cryptography]>=3.3.0",
+  "passlib[bcrypt]>=1.7.4",
+  "msgpack>=1.1.0",
+  "langchain-tavily>=0.2.18",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3.3",
+  "pytest-asyncio>=0.24.0",
+  "pytest-cov>=5.0.0",
+  "httpx[testing]>=0.27.2",
+  "faker>=30.6.0",
+  "freezegun>=1.5.1",
+  "ruff>=0.6.8",
+  "mypy>=1.11.2",
+  "types-redis>=4.6.0.20240903",
+  "ipython>=8.27.0",
+]
+test = ["pytest>=8.3.3", "pytest-asyncio>=0.24.0", "pytest-cov>=5.0.0", "httpx>=0.27.2"]
+
+[project.urls]
+Homepage = "https://github.com/stefanxfy/CraftInk"
+Issues = "https://github.com/stefanxfy/CraftInk/issues"
+
+[tool.setuptools.packages.find]
+where = ["app"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+extend-exclude = ["alembic", "migrations"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM", "PT", "RUF"]
+ignore = [
+  "E501",  # line-length is handled by formatter
+  "B008",  # do not call [function] in argument defaults
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "D"]
+"alembic/**/*.py" = ["E", "F", "UP"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+plugins = ["pydantic.mypy"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+disallow_untyped_defs = true
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+addopts = "-ra --strict-markers --strict-config"
+testpaths = ["tests"]
+asyncio_mode = "auto"
+markers = [
+  "integration: integration tests requiring external services",
+  "e2e: end-to-end tests",
+  "unit: unit tests",
+]

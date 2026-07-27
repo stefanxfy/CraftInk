@@ -1,0 +1,80 @@
+# T156 / Phase 10: nginx config template for blue-green switching.
+#
+# ``ACTIVE_POOL`` is substituted at container-start via envsubst. The
+# upstream blocks below stay fixed; only the ``server`` proxy_pass
+# targets flip. This means a rollback is a single env flip + restart
+# of *just* the nginx container.
+
+map $pool $api_upstream {
+    blue    api-blue:8000;
+    green   api-green:8000;
+    default api-blue:8000;
+}
+
+map $pool $web_upstream {
+    blue    web-blue:3000;
+    green   web-green:3000;
+    default web-blue:3000;
+}
+
+# ACTIVE_POOL is the only thing that changes between deploys.
+# Default to blue so an unset env var still serves *something*.
+map $http_x_force_pool $pool {
+    default $ACTIVE_POOL;
+    "~^blue$"    blue;
+    "~^green$"   green;
+}
+
+upstream api_upstream {
+    server api-blue:8000;
+    server api-green:8000;
+}
+
+upstream web_upstream {
+    server web-blue:3000;
+    server web-green:3000;
+}
+
+server {
+    listen 80;
+    server_name _;
+
+    # Healthcheck — always hits the live pool.
+    location = /healthz {
+        access_log off;
+        return 200 "ok\n";
+        add_header Content-Type text/plain;
+    }
+
+    # WebSocket + REST → API.
+    location /v1/ {
+        proxy_pass http://$api_upstream;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_http_version 1.1;
+    }
+    location /ws/ {
+        proxy_pass http://$api_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 86400s;
+    }
+
+    # Everything else → Next.js.
+    location / {
+        proxy_pass http://$web_upstream;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # Override header from the live client → nginx sets a marker
+    # that the API can log so we can attribute traffic to the active
+    # pool during a deploy.
+    add_header X-Active-Pool $pool always;
+}

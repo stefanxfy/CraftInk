@@ -1,0 +1,1 @@
+"""CraftInk FastAPI app package."""
