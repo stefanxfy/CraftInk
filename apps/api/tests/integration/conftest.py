@@ -147,25 +147,52 @@ def _all_public_table_names_sync(conn) -> list[str]:
 
 @pytest_asyncio.fixture
 async def seeded_prereqs(app_client):
-    """Insert one WritingStyle + LlmProviderConfig so CreateTaskCommand's FK
-    validation passes. Returns the two ids the create-task body needs."""
+    """Insert one WritingStyle + a single StyleVersion + LlmProviderConfig so
+    CreateTaskCommand's FK validation passes AND the style has a concrete
+    current pointer (2026-07-29 reversal — without the version row,
+    create_task raises 409 "no current version"). Returns the two ids the
+    create-task body needs.
+
+    The B5 fix (also part of the reversal plan): seed a VERSION row alongside
+    the WritingStyleORM and point ``current_version_id`` at it. Pre-reversal
+    fixtures only created the style row, which made every integration test
+    that hit POST /v1/tasks 409 with the new ConflictError. The default
+    description seeded here is "集成测试风格默认描述" — distinct enough that
+    a test that asserts "drafter's system message contains the style text"
+    can find it after the message is rebuilt.
+    """
     from app.infrastructure.db import session as db_session
     from app.infrastructure.db.models import (
         LlmProviderConfigORM,
         WritingStyleORM,
+        WritingStyleVersionORM,
     )
 
     factory = db_session._session_factory
     assert factory is not None, "app_client must run first to install the test factory"
 
     style_id = uuid.uuid4()
+    version_id = uuid.uuid4()
     provider_id = uuid.uuid4()
     owner_id = uuid.uuid4()
 
     async with factory() as s:
-        s.add(
-            WritingStyleORM(id=style_id, name="集成测试风格", owner_id=owner_id)
+        version = WritingStyleVersionORM(
+            id=version_id,
+            writing_style_id=style_id,
+            description="集成测试风格默认描述",
+            source="MANUAL",
+            version_label="default",
+            created_by=owner_id,
         )
+        s.add(version)
+        style = WritingStyleORM(
+            id=style_id,
+            name="集成测试风格",
+            owner_id=owner_id,
+            current_version_id=version_id,
+        )
+        s.add(style)
         s.add(
             LlmProviderConfigORM(
                 id=provider_id, display_name="stub-provider", base_url="http://stub/v1",
@@ -174,7 +201,11 @@ async def seeded_prereqs(app_client):
         )
         await s.commit()
 
-    return {"style_id": str(style_id), "llm_provider_config_id": str(provider_id)}
+    return {
+        "style_id": str(style_id),
+        "style_version_id": str(version_id),
+        "llm_provider_config_id": str(provider_id),
+    }
 
 
 async def create_task(client: AsyncClient, prereqs: dict, topic: str) -> tuple[str, str]:

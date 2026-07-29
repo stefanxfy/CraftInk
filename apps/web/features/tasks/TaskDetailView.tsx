@@ -7,6 +7,7 @@ import { useEffect, useState } from 'react';
 import { ArticleDiffView } from '../../components/article/ArticleDiffView';
 import { ArticleReader } from '../../components/article/ArticleReader';
 import { DownloadMarkdownButton } from '../../components/article/DownloadMarkdownButton';
+import { TableOfContents } from '../../components/article/TableOfContents';
 import type { ThemeValue } from '../../components/article/ThemeSwitcher';
 import { loadStoredTheme, ThemeSwitcher } from '../../components/article/ThemeSwitcher';
 import { CollapsibleCard } from '../../components/common/CollapsibleCard';
@@ -164,6 +165,7 @@ export function TaskDetailView({ taskId }: Props) {
           <CollapsibleCard
             title="最新正文"
             size="small"
+            className="latest-article-card"
             style={{ marginBottom: 16 }}
             extra={
               task.latest_version ? (
@@ -178,7 +180,14 @@ export function TaskDetailView({ taskId }: Props) {
             }
           >
             {task.latest_version ? (
-              <ArticleReader versionId={task.latest_version.id} theme={articleTheme} />
+              <Row gutter={16}>
+                <Col xs={24} md={18} className="article-body-col">
+                  <ArticleReader versionId={task.latest_version.id} theme={articleTheme} />
+                </Col>
+                <Col xs={24} md={6} className="article-toc-col">
+                  <TableOfContents versionId={task.latest_version.id} theme={articleTheme} />
+                </Col>
+              </Row>
             ) : (
               <Text type="secondary">尚无版本可展示</Text>
             )}

@@ -71,7 +71,7 @@ def _task(topic: str = "x", status: str = "QUEUED") -> ArticleTask:
         web_search_enabled=False,
         use_knowledge_base=True,
         selected_material_ids=[],
-        style_id=uuid.uuid4(),
+        style_version_id=uuid.uuid4(),
         llm_provider_config_id=uuid.uuid4(),
         created_by=uuid.uuid4(),
     )
@@ -249,7 +249,7 @@ async def _insert(session: AsyncSession, topic: str, status: str = "QUEUED") -> 
         web_search_enabled=False,
         use_knowledge_base=True,
         selected_material_ids=[],
-        style_id=uuid.uuid4(),
+        style_version_id=uuid.uuid4(),
         llm_provider_config_id=uuid.uuid4(),
         score_threshold_pass=90,
         created_by=uuid.uuid4(),

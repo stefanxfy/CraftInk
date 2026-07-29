@@ -1,13 +1,21 @@
 """Prompt registry — single source of truth for the prompts the admin can
 edit via Settings → 提示词配置 (T-?).
 
-Scope (locked with the user 2026-07-23): only 6 keys across 5 prompts:
+Scope (locked with the user 2026-07-23, extended 2026-07-29 for the AI
+Optimize feature): 8 keys across 6 prompt families:
 
   1. ``prompt.extract_style.system`` — system msg for style extraction
-  2. ``prompt.actor.role_line.drafter|reflector|rewriter`` — role identity
+  2. ``prompt.optimize_style.system`` — system msg for AI Optimize (US2+
+     2026-07-29). Added in Step 9 of the reversal plan; default text
+     follows the same free-form Markdown contract as extract_style so
+     the handler can pass the LLM reply verbatim into
+     ``StyleDescription.raw`` without a structured-output parse.
+  3. ``prompt.actor.role_line.drafter|reflector|rewriter`` — role identity
      line for each graph actor (3 keys, one per actor)
-  3. ``prompt.actor.format.rubric`` — reflector's self-eval rubric
-  4. ``prompt.schema.markdown_content.description`` — pydantic Field
+  4. ``prompt.actor.format.rubric`` — reflector's self-eval rubric
+  5. ``prompt.actor.format.paragraph_mode`` — drafter/rewriter suffix
+     injected when the task runs in paragraph_mode=True
+  6. ``prompt.schema.markdown_content.description`` — pydantic Field
      description used in ``bind_tools`` JSON Schema (MarkdownContent type
      + ArticleParagraph.content_md share this key)
 
@@ -27,6 +35,7 @@ Hardcoded prompts OUT OF SCOPE for this iteration (documented in
   - retrieval.placeholder_note
   - corrective.{pydantic,markdown_hint,generic}
   - extract_style.user_{intro,divider,per_article}
+  - optimize_style.user_template (single-shot, no template list)
   - seed.kb_*
   - draft.style_name_prefix
   - all schema Field descriptions other than markdown_content.description
@@ -45,7 +54,7 @@ Architecture:
   - ``restore_default(key)`` returns the canonical default text for
     the restore button.
 
-``ALL_PROMPTS`` is intentionally tiny (6 entries) — expanding it is
+``ALL_PROMPTS`` is intentionally tiny (8 entries) — expanding it is
 explicit, not silent. Add a new prompt by appending a new tuple here
 and bumping the snapshot test in ``test_prompt_registry.py``.
 """
@@ -76,7 +85,7 @@ class PromptSpec:
 
 
 # ---------------------------------------------------------------------
-# The 6 spec rows — copy ``default`` verbatim from the source line noted
+# The 7 spec rows — copy ``default`` verbatim from the source line noted
 # in the ``source`` extra dict. Keep them in this single source of truth;
 # every other layer (cache, route, UI) reads from ALL_PROMPTS.
 # ---------------------------------------------------------------------
@@ -93,6 +102,28 @@ _PROMPT_SPECS: tuple[PromptSpec, ...] = (
         ),
         risk_level="safe",
         extra={"source": "apps/api/app/application/commands/extract_style.py:38-42"},
+    ),
+    PromptSpec(
+        key="prompt.optimize_style.system",
+        description="「文风优化 — 系统提示词（AI 优化当前版本）」",
+        default=(
+            "你是一位严谨的文风编辑。当前已经有一份写作风格描述，请基于用户提供的改进方向"
+            "（user_input_text），结合风格名称，输出一份优化后的完整风格描述。"
+            "请以自然语言（可用 Markdown）返回一段完整的文风说明，涵盖语气、句式节奏、"
+            "结构特征、典型手法、标志性用词与禁忌等维度。该文本将作为写作风格要求直接"
+            "注入撰稿环节，请务必具体、可观测、可执行，避免抽象评价。"
+            "只输出优化后的描述，不要附加解释、前言或前后缀标记。"
+        ),
+        risk_level="safe",
+        extra={
+            "source": (
+                "apps/api/app/application/commands/optimize_style.py "
+                "(Step 10 — prompt.optimize_style.system). Mirrors the "
+                "free-form-Markdown contract of extract_style so the "
+                "handler can pass the LLM reply verbatim into "
+                "StyleDescription.raw without a structured-output parse."
+            ),
+        },
     ),
     PromptSpec(
         key="prompt.actor.role_line.drafter",

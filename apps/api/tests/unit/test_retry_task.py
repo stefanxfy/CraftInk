@@ -136,7 +136,7 @@ def _make_task(status: str) -> ArticleTask:
         web_search_enabled=False,
         use_knowledge_base=True,
         selected_material_ids=[],
-        style_id=uuid.uuid4(),
+        style_version_id=uuid.uuid4(),
         llm_provider_config_id=uuid.uuid4(),
         created_by=uuid.uuid4(),
     )
@@ -289,7 +289,7 @@ def test_retry_running_task_raises_conflict(fake_celery_send, fake_publisher_emi
         web_search_enabled=False,
         use_knowledge_base=True,
         selected_material_ids=[],
-        style_id=uuid.uuid4(),
+        style_version_id=uuid.uuid4(),
         llm_provider_config_id=uuid.uuid4(),
         created_by=uuid.uuid4(),
     )
@@ -388,7 +388,7 @@ def test_retry_preserves_task_params(fake_celery_send, fake_publisher_emit):
     """Re-running is deliberately a no-op on params. Topic, max rounds,
     style/LLM ids, materials — all must survive the retry untouched."""
     material_id = uuid.uuid4()
-    style_id = uuid.uuid4()
+    style_version_id = uuid.uuid4()
     provider_id = uuid.uuid4()
     creator_id = uuid.uuid4()
 
@@ -398,7 +398,7 @@ def test_retry_preserves_task_params(fake_celery_send, fake_publisher_emit):
         web_search_enabled=True,
         use_knowledge_base=False,
         selected_material_ids=[material_id],
-        style_id=style_id,
+        style_version_id=style_version_id,
         llm_provider_config_id=provider_id,
         created_by=creator_id,
         status="FAILED",
@@ -417,7 +417,7 @@ def test_retry_preserves_task_params(fake_celery_send, fake_publisher_emit):
     assert t.web_search_enabled is True
     assert t.use_knowledge_base is False
     assert t.selected_material_ids == [material_id]
-    assert t.style_id == style_id
+    assert t.style_version_id == style_version_id
     assert t.llm_provider_config_id == provider_id
     assert t.created_by == creator_id
 

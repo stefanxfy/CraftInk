@@ -9,6 +9,38 @@
 
 ### 新增
 
+- **AI 优化 + 写作风格版本链(2026-07-29 reversal)** — 推翻 2026-07-24 的
+  "去版本化"决策,恢复版本链并新增 AI 优化能力:
+
+  - **数据模型**: `writing_styles` 改为 *group*(元数据 +
+    `current_version_id` 指针,无 `description` 列);新增 `writing_style_versions`
+    子表(`description` + `source`[MANUAL/AI/EXTRACTED] + `version_label`)。
+    `article_tasks.style_id` → `article_tasks.style_version_id`(FK → versions)。
+    迁移 `0014_add_writing_style_versions`(10 步有序 + in-migration
+    RAISE 断言 + 真实 downgrade)。
+  - **结构修复 B1–B5**(2026-07-24 deversion 留下的 5 个静默数据 bug 全部消除):
+    - B1 `draft_only.py`: 任务读取 `style_version_id` 对应的 version + parent style,
+      4 条 NotFoundError 路径 + version-drift WARNING,杜绝"静默空文风"。
+    - B2 `count_tasks_referencing_style`: JOIN-based(原 direct 比较恒返回 0
+      → DELETE 不受保护 → FK 违例 500)。
+    - B3 `create_task`: wire-format `style_id` = group id;handler 解析为
+      `current_version_id`;group 无 current → 409(非 crash)。
+    - B4 `TaskInfoCard`: 读 rich snapshot `task.style`(group + pinned version)。
+    - B5 `conftest`: seed style + version + set current_version_id。
+  - **新 API**:
+    - `GET/POST /v1/styles/{id}/versions`(列表 + 创建版本)。
+    - `PATCH /v1/styles/{id}/versions/{vid}/current`(切换首选,guarded UPDATE)。
+    - `DELETE /v1/styles/{id}/versions/{vid}`(5-layer guard)。
+    - `POST /v1/styles/{id}/optimize`(纯 LLM,不 persist;前端两步
+      input→preview→confirm 防双写)。
+  - **新提示词**: `prompt.optimize_style.system` 注册到 admin 可编辑表(第 8 条)。
+  - **前端**: `OptimizeStyleModal`(两步)、`StyleVersionList`(当前 badge +
+    设为首选/删除)、`StyleDetailView` 重写、`TaskInfoCard` rich snapshot。
+  - **测试**: 后端 639 unit passed(含 B1 回归 + 版本 5-layer guard + B3 resolution);
+    前端 23 unit passed;集成 + e2e spec staged(docker-compose live run)。
+
+
+
 - **Settings → 提示词配置**(admin UI 入口 `/settings/prompts`):
   暴露 6 个物理 key(对应 5 条提示词 + 1 个 JSON Schema 描述):
 

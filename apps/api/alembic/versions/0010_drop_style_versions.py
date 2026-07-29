@@ -4,6 +4,16 @@ Revision ID: 0010_drop_style_versions
 Revises: 0009_task_run_stages
 Create Date: 2026-07-24 00:00:00
 
+.. deprecated:: 2026-07-29
+   **This migration's model decision was REVERSED by 0014**
+   (``0014_add_writing_style_versions``). The version chain is back;
+   ``article_tasks`` again pins a specific version via
+   ``style_version_id`` (FK → ``writing_style_versions.id``). This file
+   is kept as a HISTORICAL record of the 2026-07-24 deversion and its
+   reasoning — do not treat its model assertions as current truth.
+
+Original (2026-07-24) intent below — superseded by 0014:
+
 Collapses the writing-style model to a single mutable row. Drops the
 ``style_versions`` append-only snapshot chain and the
 ``style_optimization_proposals`` table, and repoints
@@ -12,6 +22,14 @@ Collapses the writing-style model to a single mutable row. Drops the
 every referencing task immediately — there is no per-task snapshot, which
 fixes the bug where edits to ``WritingStyle.description`` never reached the
 LLM (it was reading the isolated ``StyleVersion.description``).
+
+Why this came back (0014 rationale): the deversion traded one bug
+(edits-not-reaching-LLM) for the loss of version history + the ability to
+AI-optimize without overwriting. 0014 keeps the *structural* fix that
+mattered — the task pins the exact row the drafter reads — but makes that
+row a VERSION (immutable snapshot) rather than the group's mutable
+description, restoring version history without reintroducing the
+dual-source-of-truth bug.
 
 Backfill: each existing task's ``style_id`` is resolved from its pinned
 ``style_version_id``'s parent ``style_id`` BEFORE ``style_versions`` is

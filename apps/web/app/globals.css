@@ -174,3 +174,145 @@ a:hover {
   display: block;
   margin: 12px auto;
 }
+
+/* ---- 文章目录（TOC）----
+   布局：最新正文 Card 内部分左右两栏（md≥18 正文 / md=6 目录）。
+   浅色主题用「墨·工」米黄底；深色主题（dark/gray/abyss/...）下走
+   深青灰不透明底，避免被 AntD Card 的白底"吞掉"。
+
+   滚动跟随：sticky 放在 `.article-toc` 元素本身，**不**放在包裹它的
+   Col 上。原因：
+   1. Col 是 AntD Row（display: flex）的 flex 子项，自身高度被 Row
+      拉成"与文章 Col 等高" —— 即使 `align-self: flex-start` 也不
+      一定能释放 sticky 所需空间。
+   2. ant-card-body 默认用来给 Card 圆角做内 clip；任意 sticky 祖先
+      有 `overflow: hidden` 都会让 sticky 失效。这里显式给 Card body
+      `overflow: visible`，让 TOC 能从 Card body 里"溢"出来跟随滚动。
+   3. sticky 顶部留 16px 避免 TOC 第一条贴视口边；max-height 卡到
+      `100vh - 80px` 防止极长目录溢出屏幕。 */
+.article-toc-col {
+  /* 普通 flex child：不再放 sticky，留给 .article-toc 自己。 */
+}
+
+@media (min-width: 768px) {
+  .article-toc {
+    position: sticky;
+    top: 16px;
+  }
+}
+
+.article-toc {
+  font-family: var(--font-body);
+  font-size: 13px;
+  line-height: 1.6;
+  padding: 12px 14px;
+  border: 1px solid var(--color-line);
+  border-radius: 6px;
+  background: var(--color-paper-soft);
+  max-height: calc(100vh - 80px);
+  overflow-y: auto;
+}
+
+/* AntD Card body 默认根据内边距/圆角可能加 `overflow: hidden` —— 那会
+   让 `.article-toc` 的 sticky 失效。仅作用于"最新正文"卡片。 */
+.latest-article-card .ant-card-body {
+  overflow: visible;
+}
+
+.article-toc__title {
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--color-ink-soft);
+  text-transform: uppercase;
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.article-toc__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.article-toc__item {
+  margin: 2px 0;
+}
+
+.article-toc__link {
+  display: block;
+  padding: 4px 8px;
+  border-radius: 4px;
+  color: var(--color-ink-soft);
+  text-decoration: none;
+  border-left: 2px solid transparent;
+  transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+  /* 标题文本最长一行省略，避免长目录撑开列宽 */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.article-toc__link:hover {
+  color: var(--color-cinnabar);
+  background: rgba(182, 85, 58, 0.06);
+}
+
+.article-toc__item--level-3 .article-toc__link {
+  padding-left: 20px;
+  font-size: 12px;
+  color: var(--color-ink-soft);
+  opacity: 0.85;
+}
+
+.article-toc__item--active > .article-toc__link {
+  color: var(--color-cinnabar);
+  background: rgba(182, 85, 58, 0.1);
+  border-left-color: var(--color-cinnabar);
+  font-weight: 600;
+}
+
+/* 暗黑系主题：TaskDetailView 显式给 TOC 加 `article-toc--dark` 类（避免
+   跨 Col 用 `:has()` 选 Cherry 兄弟节点，CSS 兼容性更稳）。
+   关键 ⚠️：TOC 在 AntD CollapsibleCard 里，Card 底色仍是白的；之前
+   的 `rgba(255,255,255,0.06)` 半透明白底浮在白 Card 上变成「白底白
+   文字」 → 项名消失，只剩 hover 的粉色背景救一下。改用**深色不透明
+   底**（#1f2933 系深青灰）+ 浅灰文字，与 Cherry 暗色预览区同色系，
+   不会随 Card 底色改变而失读。 */
+.article-toc--dark {
+  --article-toc-bg: #1f2933;
+  --article-toc-border: rgba(255, 255, 255, 0.18);
+  --article-toc-text: rgba(255, 255, 255, 0.82);
+  --article-toc-text-dim: rgba(255, 255, 255, 0.55);
+  --article-toc-hover-bg: rgba(210, 120, 90, 0.18);
+  --article-toc-active-bg: rgba(210, 120, 90, 0.22);
+  --article-toc-active-border: var(--color-cinnabar-soft);
+}
+
+.article-toc--dark {
+  background: var(--article-toc-bg);
+  border-color: var(--article-toc-border);
+  color: var(--article-toc-text);
+}
+
+.article-toc--dark .article-toc__title {
+  color: var(--article-toc-text-dim);
+  border-bottom-color: var(--article-toc-border);
+}
+
+.article-toc--dark .article-toc__link {
+  color: var(--article-toc-text);
+}
+
+.article-toc--dark .article-toc__link:hover {
+  color: var(--color-cinnabar-soft);
+  background: var(--article-toc-hover-bg);
+}
+
+.article-toc--dark .article-toc__item--active > .article-toc__link {
+  color: var(--color-cinnabar-soft);
+  background: var(--article-toc-active-bg);
+  border-left-color: var(--article-toc-active-border);
+}

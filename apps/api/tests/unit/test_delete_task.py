@@ -72,6 +72,7 @@ async def _seed_minimal_task(session: AsyncSession, status: str = "FAILED"):
         ReflectionRoundORM,
         ReviewORM,
         WritingStyleORM,
+        WritingStyleVersionORM,
         TaskEventORM,
         TaskRunORM,
         UsageMetricORM,
@@ -82,16 +83,29 @@ async def _seed_minimal_task(session: AsyncSession, status: str = "FAILED"):
     version_id = uuid.uuid4()
     paragraph_id = uuid.uuid4()
     style_id = uuid.uuid4()
+    style_version_id = uuid.uuid4()
 
-    # article_tasks.style_id is a non-null FK to writing_styles, so seed a
-    # WritingStyle row. The cascade never touches writing_styles, but seeding
-    # this lets us turn PRAGMA foreign_keys=ON for a faithful cascade ordering
-    # check (postgres equivalent).
+    # After the 2026-07-29 reversal, article_tasks.style_version_id is a
+    # non-null FK to writing_style_versions (NOT writing_styles). We seed a
+    # style group + one version, point current_version_id at it, and pin
+    # that version on the task. The cascade never touches writing_styles
+    # or writing_style_versions, but seeding both lets us turn
+    # PRAGMA foreign_keys=ON for a faithful cascade ordering check
+    # (postgres equivalent).
     session.add(
         WritingStyleORM(
             id=style_id,
             name="x",
             owner_id=uuid.uuid4(),
+            current_version_id=style_version_id,
+        )
+    )
+    session.add(
+        WritingStyleVersionORM(
+            id=style_version_id,
+            writing_style_id=style_id,
+            description="x-style-version",
+            source="MANUAL",
         )
     )
     session.add(
@@ -103,7 +117,7 @@ async def _seed_minimal_task(session: AsyncSession, status: str = "FAILED"):
             web_search_enabled=False,
             use_knowledge_base=True,
             selected_material_ids=[],
-            style_id=style_id,
+            style_version_id=style_version_id,
             llm_provider_config_id=None,
             created_by=uuid.uuid4(),
         )
@@ -249,7 +263,7 @@ def _fake_domain_task(status: str) -> ArticleTask:
         web_search_enabled=False,
         use_knowledge_base=True,
         selected_material_ids=[],
-        style_id=uuid.uuid4(),
+        style_version_id=uuid.uuid4(),
         llm_provider_config_id=None,
         created_by=uuid.uuid4(),
     )
@@ -376,15 +390,29 @@ async def test_repo_delete_returns_false_when_missing(session):
 
 async def test_repo_delete_is_noop_when_task_has_no_runs(session):
     """A FAILED task that never produced a run still deletes cleanly."""
-    from app.infrastructure.db.models import ArticleTaskORM, WritingStyleORM
+    from app.infrastructure.db.models import (
+        ArticleTaskORM,
+        WritingStyleORM,
+        WritingStyleVersionORM,
+    )
 
     task_id = uuid.uuid4()
     style_id = uuid.uuid4()
+    style_version_id = uuid.uuid4()
     session.add(
         WritingStyleORM(
             id=style_id,
             name="x",
             owner_id=uuid.uuid4(),
+            current_version_id=style_version_id,
+        )
+    )
+    session.add(
+        WritingStyleVersionORM(
+            id=style_version_id,
+            writing_style_id=style_id,
+            description="x",
+            source="MANUAL",
         )
     )
     session.add(
@@ -396,7 +424,7 @@ async def test_repo_delete_is_noop_when_task_has_no_runs(session):
             web_search_enabled=False,
             use_knowledge_base=True,
             selected_material_ids=[],
-            style_id=style_id,
+            style_version_id=style_version_id,
             llm_provider_config_id=None,
             created_by=uuid.uuid4(),
         )

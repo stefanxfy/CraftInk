@@ -251,13 +251,60 @@ async def get_task(task_id: uuid.UUID, session: AsyncSession = Depends(get_sessi
     # SQL into a single CTE without changing the route contract.
     usage_agg = await deps["usage_service"].aggregate(task.id)
     usage_breakdown = await deps["usage_service"].breakdown(task.id)
+
+    # 2026-07-29 reversal: rich style snapshot. The task pins a
+    # SPECIFIC style version (``style_version_id``), not a style group.
+    # The frontend needs the parent style GROUP id (for matching against
+    # ``styles.data`` on the list page) PLUS the pinned version (for
+    # badges / "this is the version that was in effect when the task ran")
+    # PLUS the version's full record (description, source, label) so a
+    # user reading the task detail can see EXACTLY what style the drafter
+    # was using. Two SELECTs (version + parent style group); only fired
+    # if the task has a style_version_id (legacy edge case where some
+    # path omitted it — should not happen post-0014 backfill).
+    style_snapshot: dict[str, Any] | None = None
+    if task.style_version_id is not None:
+        # Rename to `style_version` / `writing_style` — the outer `version`
+        # local at the top of this function is the ARTICLE version
+        # (``detail[2]``). Shadowing it with a StyleVersion here would make
+        # ``version.version_index`` at the ``latest_version`` block below
+        # resolve against the wrong object (StyleVersion lacks
+        # ``version_index``) → 500 AttributeError on every GET /tasks/{id}
+        # with a style bound. 2026-07-29 BUG introduced and self-caught.
+        style_version = await deps["style_repo"].get_version(task.style_version_id)
+        if style_version is not None:
+            writing_style = await deps["style_repo"].get_style(style_version.writing_style_id)
+            if writing_style is not None:
+                style_snapshot = {
+                    "style_id": str(writing_style.id),
+                    "style_name": writing_style.name,
+                    "style_version_id": str(style_version.id),
+                    "style_version": {
+                        "id": str(style_version.id),
+                        "description": style_version.description,
+                        "source": style_version.source,
+                        "version_label": style_version.version_label,
+                        "created_at": style_version.created_at.isoformat(),
+                    },
+                }
+
     return {
         "data": {
             "id": str(task.id),
             "topic": task.topic,
             "status": task.status,
             "max_reflection_rounds": task.max_reflection_rounds,
-            "style_id": str(task.style_id) if task.style_id else None,
+            # Legacy single field. Kept for backward compat with the
+            # frontend's existing matchers; equals the GROUP id so
+            # ``styles.data.find(s => s.id === task.style_id)`` still
+            # works. Use ``style.style_id`` below for the new contract.
+            "style_id": (
+                style_snapshot["style_id"] if style_snapshot else None
+            ),
+            "style": style_snapshot,
+            "style_version_id": (
+                style_snapshot["style_version_id"] if style_snapshot else None
+            ),
             "llm_provider_config_id": str(task.llm_provider_config_id)
             if task.llm_provider_config_id
             else None,

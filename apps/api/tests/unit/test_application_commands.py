@@ -129,7 +129,7 @@ def article_task_in_review_state() -> ArticleTask:
     task = ArticleTask(
         topic='墨与纸',
         status='WAITING_REVIEW',
-        style_id=uuid.uuid4(),
+        style_version_id=uuid.uuid4(),
         llm_provider_config_id=uuid.uuid4(),
     )
     run = TaskRun(id=uuid.uuid4(), task_id=task.id, run_index=1, status='COMPLETED')
@@ -145,7 +145,7 @@ def article_task_in_review_state() -> ArticleTask:
 
 
 def test_submit_review_approves_on_pass_threshold():
-    task = ArticleTask(topic='ok', status='WAITING_REVIEW', style_id=uuid.uuid4(), llm_provider_config_id=uuid.uuid4())
+    task = ArticleTask(topic='ok', status='WAITING_REVIEW', style_version_id=uuid.uuid4(), llm_provider_config_id=uuid.uuid4())
     run = TaskRun(id=uuid.uuid4(), task_id=task.id, run_index=1, status='COMPLETED')
     version = ArticleVersion(id=uuid.uuid4(), run_id=run.id, task_id=task.id, version_index=1, status='WAITING_REVIEW')
 
@@ -178,7 +178,7 @@ def test_submit_review_approves_on_pass_threshold():
 
 
 def test_submit_review_routes_to_rework_under_threshold():
-    task = ArticleTask(topic='ok', status='WAITING_REVIEW', style_id=uuid.uuid4(), llm_provider_config_id=uuid.uuid4())
+    task = ArticleTask(topic='ok', status='WAITING_REVIEW', style_version_id=uuid.uuid4(), llm_provider_config_id=uuid.uuid4())
     run = TaskRun(id=uuid.uuid4(), task_id=task.id, run_index=1, status='COMPLETED')
     version = ArticleVersion(id=uuid.uuid4(), run_id=run.id, task_id=task.id, version_index=1, status='WAITING_REVIEW')
 
@@ -210,7 +210,7 @@ def test_submit_review_routes_to_rework_under_threshold():
 
 
 def test_request_rework_creates_a_new_run_via_reenter_queue(monkeypatch):
-    task = ArticleTask(topic='ok', status='WAITING_REVIEW', style_id=uuid.uuid4(), llm_provider_config_id=uuid.uuid4())
+    task = ArticleTask(topic='ok', status='WAITING_REVIEW', style_version_id=uuid.uuid4(), llm_provider_config_id=uuid.uuid4())
     run = TaskRun(id=uuid.uuid4(), task_id=task.id, run_index=1, status='COMPLETED')
     version = ArticleVersion(id=uuid.uuid4(), run_id=run.id, task_id=task.id, version_index=1, status='WAITING_REVIEW')
 
@@ -263,7 +263,7 @@ def test_request_rework_switches_provider(monkeypatch):
     original = uuid.uuid4()
     switched = uuid.uuid4()
     task = ArticleTask(
-        topic='ok', status='WAITING_REVIEW', style_id=uuid.uuid4(), llm_provider_config_id=original
+        topic='ok', status='WAITING_REVIEW', style_version_id=uuid.uuid4(), llm_provider_config_id=original
     )
     run = TaskRun(id=uuid.uuid4(), task_id=task.id, run_index=1, status='COMPLETED')
     version = ArticleVersion(
@@ -301,7 +301,7 @@ def test_request_rework_unknown_provider_raises_not_found(monkeypatch):
     leave the task's provider untouched (fail closed — never a silent fallback)."""
     original = uuid.uuid4()
     task = ArticleTask(
-        topic='ok', status='WAITING_REVIEW', style_id=uuid.uuid4(), llm_provider_config_id=original
+        topic='ok', status='WAITING_REVIEW', style_version_id=uuid.uuid4(), llm_provider_config_id=original
     )
     run = TaskRun(id=uuid.uuid4(), task_id=task.id, run_index=1, status='COMPLETED')
     version = ArticleVersion(
@@ -334,7 +334,7 @@ def test_request_rework_unknown_provider_raises_not_found(monkeypatch):
 
 
 def test_submit_review_on_nonexistent_version_raises_not_found():
-    fake_task = _FakeTaskRepo(ArticleTask(topic='ok', style_id=uuid.uuid4(), llm_provider_config_id=uuid.uuid4()))
+    fake_task = _FakeTaskRepo(ArticleTask(topic='ok', style_version_id=uuid.uuid4(), llm_provider_config_id=uuid.uuid4()))
     fake_run = _FakeRunRepo(TaskRun(id=uuid.uuid4(), task_id=uuid.uuid4(), run_index=1, status='COMPLETED'))
     fake_version = _FakeVersionRepo(ArticleVersion(id=uuid.uuid4(), run_id=uuid.uuid4(), task_id=uuid.uuid4(), version_index=1, status='DRAFT'))
     fake_review = _FakeReviewRepo()
@@ -356,7 +356,7 @@ def test_submit_review_on_nonexistent_version_raises_not_found():
 
 
 def test_submit_review_rejects_when_task_not_in_review_state():
-    task = ArticleTask(topic='ok', status='RUNNING', style_id=uuid.uuid4(), llm_provider_config_id=uuid.uuid4())
+    task = ArticleTask(topic='ok', status='RUNNING', style_version_id=uuid.uuid4(), llm_provider_config_id=uuid.uuid4())
     version = ArticleVersion(id=uuid.uuid4(), run_id=uuid.uuid4(), task_id=task.id, version_index=1, status='DRAFT')
 
     fake_task = _FakeTaskRepo(task)
@@ -391,7 +391,7 @@ def test_submit_review_approve_terminalizes_a_running_run():
     task = ArticleTask(
         topic='ok',
         status='WAITING_REVIEW',
-        style_id=uuid.uuid4(),
+        style_version_id=uuid.uuid4(),
         llm_provider_config_id=uuid.uuid4(),
     )
     run = TaskRun(id=uuid.uuid4(), task_id=task.id, run_index=1, status='RUNNING')
@@ -438,7 +438,7 @@ def test_submit_review_request_rework_leaves_run_non_terminal():
     task = ArticleTask(
         topic='ok',
         status='WAITING_REVIEW',
-        style_id=uuid.uuid4(),
+        style_version_id=uuid.uuid4(),
         llm_provider_config_id=uuid.uuid4(),
     )
     run = TaskRun(id=uuid.uuid4(), task_id=task.id, run_index=1, status='RUNNING')
@@ -486,7 +486,7 @@ def test_submit_review_approve_is_idempotent_when_run_already_terminal():
     task = ArticleTask(
         topic='ok',
         status='WAITING_REVIEW',
-        style_id=uuid.uuid4(),
+        style_version_id=uuid.uuid4(),
         llm_provider_config_id=uuid.uuid4(),
     )
     pre_stamped = _dt.datetime(2099, 1, 1, tzinfo=_dt.timezone.utc)
@@ -545,7 +545,7 @@ def test_request_rework_terminalizes_previous_run(monkeypatch):
     task = ArticleTask(
         topic='ok',
         status='WAITING_REVIEW',
-        style_id=uuid.uuid4(),
+        style_version_id=uuid.uuid4(),
         llm_provider_config_id=uuid.uuid4(),
     )
     previous = TaskRun(id=uuid.uuid4(), task_id=task.id, run_index=1, status='RUNNING')
@@ -617,7 +617,7 @@ def test_get_task_detail_returns_task_wide_latest_version_when_newest_run_has_no
     task = ArticleTask(
         topic="ok",
         status="REWORKING",
-        style_id=uuid.uuid4(),
+        style_version_id=uuid.uuid4(),
         llm_provider_config_id=uuid.uuid4(),
     )
     # Newest run (the rework) exists but has produced no version yet.

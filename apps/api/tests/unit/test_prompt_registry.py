@@ -3,7 +3,7 @@
 Pins two contracts:
 
   1. **Single source of truth** — ``ALL_PROMPTS`` MUST contain exactly
-     the 7 keys currently advertised in the UI. Adding a new key
+     the 8 keys currently advertised in the UI. Adding a new key
      requires updating this test (intentional) so a silent expansion
      can't slip in.
 
@@ -48,6 +48,7 @@ EXPECTED_KEYS: tuple[str, ...] = (
     "prompt.actor.role_line.reflector",
     "prompt.actor.role_line.rewriter",
     "prompt.extract_style.system",
+    "prompt.optimize_style.system",
     "prompt.schema.markdown_content.description",
 )
 
@@ -119,11 +120,19 @@ EXPECTED_HASHES: dict[str, str] = {
         "每段 content_md 仍须遵守该字段的 Markdown 格式契约。"
         "改写时 paragraph_id 必须与上一版对应段落一致。"
     ),
+    "prompt.optimize_style.system": _sha256(
+        "你是一位严谨的文风编辑。当前已经有一份写作风格描述，请基于用户提供的改进方向"
+        "（user_input_text），结合风格名称，输出一份优化后的完整风格描述。"
+        "请以自然语言（可用 Markdown）返回一段完整的文风说明，涵盖语气、句式节奏、"
+        "结构特征、典型手法、标志性用词与禁忌等维度。该文本将作为写作风格要求直接"
+        "注入撰稿环节，请务必具体、可观测、可执行，避免抽象评价。"
+        "只输出优化后的描述，不要附加解释、前言或前后缀标记。"
+    ),
 }
 
 
 def test_all_prompts_has_exactly_expected_keys() -> None:
-    """ALL_PROMPTS must contain EXACTLY the 7 expected keys — no more,
+    """ALL_PROMPTS must contain EXACTLY the 8 expected keys — no more,
     no less. Adding a new admin-editable prompt requires updating both
     this test and the release-checklist.md."""
     assert tuple(sorted(ALL_PROMPTS.keys())) == EXPECTED_KEYS

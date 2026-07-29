@@ -3,9 +3,18 @@
 Pure read-side orchestrations over StyleRepository. They intentionally do not
 touch the LLM provider, do not emit events, and do not mutate state.
 
-Revised 2026-07: the version chain and optimization-proposal features were
-removed, so the only read paths are list + detail (both return the single
-mutable WritingStyle row).
+2026-07-29 reversal: the version chain is BACK. ``WritingStyle`` is now a
+group row holding only metadata + a ``current_version_id`` pointer; the
+description lives on ``StyleVersion`` rows. The list + detail queries
+return the single group row; the version-aware read paths live in
+``commands/style_versions.py`` (handlers for create/delete/set-current)
+and the alias ``ListVersionsQuery`` ‎↔ ``ListVersionsHandler`` re-exported
+from there for symmetry with the create-side.
+
+The read path here stays small: GET-style and GET-style-list. The
+detail response is then enriched by the route layer with a
+``current_version`` snapshot via the repository's ``get_current_version``
+helper.
 """
 from __future__ import annotations
 

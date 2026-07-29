@@ -40,7 +40,7 @@ class ArticleTaskRepositoryImpl:
             web_search_enabled=task.web_search_enabled,
             use_knowledge_base=task.use_knowledge_base,
             selected_material_ids=[str(x) for x in task.selected_material_ids],
-            style_id=task.style_id,
+            style_version_id=task.style_version_id,
             llm_provider_config_id=task.llm_provider_config_id,
             score_threshold_pass=task.score_threshold_pass,
             paragraph_mode=task.paragraph_mode,

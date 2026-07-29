@@ -75,7 +75,30 @@ export interface TaskDetail {
   topic: string;
   status: TaskStatus;
   max_reflection_rounds: number;
+  /** STYLE GROUP id (the legacy single field, kept for backward compat
+   *  with the list page's `styles.data.find(s => s.id === task.style_id)`
+   *  matcher). Use `style` for the rich snapshot. NULL only when the
+   *  style/version couldn't be resolved (transient edge case). */
   style_id: string | null;
+  /** 2026-07-29 reversal rich snapshot — the parent style GROUP plus the
+   *  PINNED version (the row the drafter actually read). NULL only in
+   *  the transient unresolved edge case. */
+  style?: {
+    style_id: string;
+    style_name: string;
+    style_version_id: string;
+    style_version: {
+      id: string;
+      description: string;
+      source: 'MANUAL' | 'AI' | 'EXTRACTED';
+      version_label: string | null;
+      created_at: string;
+    };
+  } | null;
+  /** The version the task pinned at create-time. Equals
+   *  `style.style_version_id` when `style` is present; NULL in the
+   *  transient unresolved edge case. */
+  style_version_id?: string | null;
   llm_provider_config_id: string | null;
   web_search_enabled: boolean;
   /** ReAct 分段生成开关 (true=draft/rewrite 逐段生成 + 逐段 WS 流式推送)。
@@ -125,23 +148,74 @@ export interface ReviewInput {
 export interface WritingStyle {
   id: string;
   name: string;
-  description: string;
   owner_id: string;
+  /** The style's preferred version pointer (group → version). NULL only
+   *  in transient post-migration state; create_task 409s in that case.
+   *  No DB-level FK — application-layer validated (see registry reversal
+   *  2026-07-29). */
+  current_version_id: string | null;
   created_at: string;
   updated_at: string;
 }
 
-export interface StyleDetail extends WritingStyle {}
+/** A single immutable version of a style. Owns the ``description`` the
+ *  drafter reads. source distinguishes how the row was produced. */
+export interface WritingStyleVersion {
+  id: string;
+  writing_style_id: string;
+  description: string;
+  source: 'MANUAL' | 'AI' | 'EXTRACTED';
+  version_label: string | null;
+  created_at: string;
+  created_by: string | null;
+}
+
+export interface StyleDetail extends WritingStyle {
+  /** Rich snapshot: the current version hydrated by the route layer so
+   *  the detail page can render the full state in one round-trip. */
+  current_version: WritingStyleVersion | null;
+}
 
 export interface CreateStyleInput {
   name: string;
   description?: string;
   owner_id?: string;
+  version_label?: string;
 }
 
 export interface UpdateStyleInput {
+  /** Renames the style GROUP (writing_styles.name). */
   name?: string;
+  /** Sugar: creates a new ``source='MANUAL'`` version and sets it
+   *  current in the same transaction. */
   description?: string;
+  version_label?: string;
+  /** Whether the new version also becomes the preferred one. Default
+   *  true. */
+  set_as_current?: boolean;
+}
+
+export interface CreateStyleVersionInput {
+  description: string;
+  source?: 'MANUAL' | 'AI' | 'EXTRACTED';
+  version_label?: string;
+  /** Default true — the AI-optimize preview passes the user's checkbox
+   *  value here so they can keep the candidate around without flipping
+   *  the pointer. */
+  set_as_current?: boolean;
+}
+
+export interface OptimizeStyleInput {
+  user_input_text: string;
+  provider_id?: string;
+  enable_thinking?: boolean;
+  max_tokens?: number;
+}
+
+/** Pure LLM reply — NOT persisted. The caller (UI) previews, edits, then
+ *  commits via POST /v1/styles/{id}/versions with source='AI'. */
+export interface OptimizeStyleResponse {
+  suggested_description: string;
 }
 
 export interface ExtractStyleInput {

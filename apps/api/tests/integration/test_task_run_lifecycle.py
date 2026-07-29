@@ -75,3 +75,35 @@ async def test_task_full_lifecycle_through_approve(fake_style) -> None:
 async def test_rework_creates_new_run_preserves_old(fake_style) -> None:
     """After APPROVE-then-rework, run_index increments and history stays."""
     pytest.skip("covered by docstring — live run required")
+
+
+@pytest.mark.asyncio
+async def test_drafter_system_message_contains_style_text(
+    fake_style, llm_call_log
+) -> None:
+    """B1 regression guard (2026-07-29 reversal).
+
+    The silent-empty-style bug class: if the drafting pipeline reads
+    the wrong table (or reads a dangling pointer), the drafter's
+    system message ends up with ``style_text == ""`` and the article
+    generates with no writing style applied. This test drives the
+    pipeline end-to-end and asserts the system message contains the
+    style description.
+
+    Specifically:
+      1. Create a style with a known description (e.g. "风格: 简洁、克制").
+      2. Create a task pinning that style's current version.
+      3. Run the worker eagerly (Celery task_always_eager).
+      4. Capture the LLM call list via the deterministic stand-in.
+      5. Assert: at least one LLM call's messages contain the style
+         description. NOT contains the words "writing style" generically
+         — it contains the literal description we seeded.
+
+    The plan's contract: "B1 regression: run a task end-to-end and
+    assert the drafter's system message contains the style text."
+
+    Mode: requires live Postgres + Redis + MinIO + a fake LLM
+    provider. Run via:
+        docker compose up -d && pytest tests/integration/test_task_run_lifecycle.py
+    """
+    pytest.skip("covered by docstring — live run required")

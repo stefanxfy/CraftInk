@@ -58,6 +58,29 @@ class SystemConfig(SQLModel, table=True):
 
 # =====================================================================
 # Writing style (US2)
+#
+# 2026-07-29 reversal: a style is now a *group* with 1..N version rows.
+# ``WritingStyleORM`` holds metadata + the ``current_version_id`` pointer to
+# the version whose ``description`` the drafting pipeline reads.
+# ``WritingStyleVersionORM`` is the 1..N child table; each version carries
+# its own ``description`` + ``source`` (MANUAL/AI/EXTRACTED) +
+# ``version_label`` (optional human tag).
+#
+# Why the split? The 2026-07-24 deversion collapsed versions because the
+# then-existing dual-source-of-truth bug had ``UpdateStyleHandler`` writing
+# ``WritingStyle.description`` while the drafter read
+# ``StyleVersion.description`` — edits never reached the LLM. The new design
+# eliminates that bug *structurally*: ``article_tasks.style_version_id``
+# points directly at the version row the drafter reads, so there is no
+# second description field to drift out of sync. Manual edits through
+# ``PATCH /styles/{id}`` now create a new MANUAL version rather than
+# overwriting in place, giving users version history for free.
+#
+# ``current_version_id`` deliberately has NO DB-level FK constraint: the
+# integrity is enforced at the application layer (the version-create and
+# set-current handlers verify membership in one statement with a guarded
+# UPDATE), and a circular FK with CASCADE here would be a footgun for
+# cascade ordering during style deletion.
 # =====================================================================
 
 
@@ -69,9 +92,13 @@ class WritingStyleORM(SQLModel, table=True):
         sa_column=Column(UUID(as_uuid=True), primary_key=True),
     )
     name: str = Field(sa_column=Column(String(120), nullable=False))
-    description: Optional[str] = Field(default=None, sa_column=Column(Text))
     owner_id: uuid.UUID = Field(
         sa_column=Column(UUID(as_uuid=True), nullable=False, index=True)
+    )
+    # Pointer to the version whose description the drafting pipeline reads.
+    # No DB-level FK (see module docstring); application-layer validated.
+    current_version_id: Optional[uuid.UUID] = Field(
+        default=None, sa_column=Column(UUID(as_uuid=True), nullable=True, index=True)
     )
     created_at: datetime = Field(
         default_factory=_utc_now,
@@ -80,6 +107,55 @@ class WritingStyleORM(SQLModel, table=True):
     updated_at: datetime = Field(
         default_factory=_utc_now,
         sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+
+
+class WritingStyleVersionORM(SQLModel, table=True):
+    """A single version of a WritingStyle's description.
+
+    Created on style-create (MANUAL) or via the AI Optimize flow (AI) or
+    via the extract-style-from-materials flow (EXTRACTED). One row per
+    candidate; the parent ``WritingStyleORM.current_version_id`` decides
+    which one the drafter reads.
+
+    ON DELETE CASCADE on ``writing_style_id`` so deleting the whole style
+    removes its version history (the user already accepted that via
+    DeleteStyleHandler's task-reference guard at the application layer).
+    """
+
+    __tablename__ = "writing_style_versions"
+
+    id: uuid.UUID = Field(
+        default_factory=uuid.uuid4,
+        sa_column=Column(UUID(as_uuid=True), primary_key=True),
+    )
+    writing_style_id: uuid.UUID = Field(
+        sa_column=Column(
+            UUID(as_uuid=True),
+            ForeignKey("writing_styles.id", ondelete="CASCADE"),
+            nullable=False,
+        )
+    )
+    description: str = Field(sa_column=Column(Text, nullable=False))
+    # VARCHAR(20) + CHECK rather than PG ENUM — autogenerate can't detect
+    # orphan ENUM types, and migration 0010 had to hand-write
+    # ``DROP TYPE IF EXISTS style_source`` for the same reason. VARCHAR
+    # sidesteps that trap.
+    source: str = Field(
+        default="MANUAL",
+        sa_column=Column(
+            String(20),
+            nullable=False,
+            server_default=text("'MANUAL'"),
+        ),
+    )
+    version_label: Optional[str] = Field(default=None, sa_column=Column(String(40)))
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+    created_by: Optional[uuid.UUID] = Field(
+        default=None, sa_column=Column(UUID(as_uuid=True), nullable=True)
     )
 
 
@@ -337,8 +413,8 @@ class ArticleTaskORM(SQLModel, table=True):
     selected_material_ids: list[uuid.UUID] = Field(
         default_factory=list, sa_column=Column(JSON().with_variant(JSONB(), "postgresql"), nullable=False, default=list)
     )
-    style_id: uuid.UUID = Field(
-        sa_column=Column(UUID(as_uuid=True), ForeignKey("writing_styles.id"), nullable=False)
+    style_version_id: uuid.UUID = Field(
+        sa_column=Column(UUID(as_uuid=True), ForeignKey("writing_style_versions.id"), nullable=False)
     )
     # Nullable + ON DELETE SET NULL: deleting a provider must not block on
     # referencing tasks. ``draft_only`` already nulls/missing-tolerates the

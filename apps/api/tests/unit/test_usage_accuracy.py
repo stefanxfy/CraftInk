@@ -65,12 +65,31 @@ async def _seed_task_run_metric(
         TaskRunORM,
         UsageMetricORM,
         WritingStyleORM,
+        WritingStyleVersionORM,
     )
 
-    # FK prerequisites — ArticleTaskORM.style_id is NOT NULL,
-    # llm_provider_config_id is nullable but the style FK is not.
+    # FK prerequisites — after the 2026-07-29 reversal,
+    # ArticleTaskORM.style_version_id is a NOT NULL FK to
+    # writing_style_versions; llm_provider_config_id is nullable but the
+    # version FK is not. Seed a style + version + pin the version.
     style_id = uuid.uuid4()
-    session.add(WritingStyleORM(id=style_id, name="t", owner_id=uuid.uuid4()))
+    style_version_id = uuid.uuid4()
+    session.add(
+        WritingStyleORM(
+            id=style_id,
+            name="t",
+            owner_id=uuid.uuid4(),
+            current_version_id=style_version_id,
+        )
+    )
+    session.add(
+        WritingStyleVersionORM(
+            id=style_version_id,
+            writing_style_id=style_id,
+            description="t",
+            source="MANUAL",
+        )
+    )
     await session.flush()
 
     provider_id = uuid.uuid4()
@@ -96,7 +115,7 @@ async def _seed_task_run_metric(
             id=task_id,
             topic="t",
             status="WAITING_REVIEW",
-            style_id=style_id,
+            style_version_id=style_version_id,
             llm_provider_config_id=provider_id,
             created_by=uuid.uuid4(),
         )
@@ -239,10 +258,28 @@ async def _seed_minimal_task(session: AsyncSession, *, status: str = "QUEUED") -
         ArticleTaskORM,
         LlmProviderConfigORM,
         WritingStyleORM,
+        WritingStyleVersionORM,
     )
 
+    # After the 2026-07-29 reversal, the task pins a style VERSION.
     style_id = uuid.uuid4()
-    session.add(WritingStyleORM(id=style_id, name="t", owner_id=uuid.uuid4()))
+    style_version_id = uuid.uuid4()
+    session.add(
+        WritingStyleORM(
+            id=style_id,
+            name="t",
+            owner_id=uuid.uuid4(),
+            current_version_id=style_version_id,
+        )
+    )
+    session.add(
+        WritingStyleVersionORM(
+            id=style_version_id,
+            writing_style_id=style_id,
+            description="t",
+            source="MANUAL",
+        )
+    )
     await session.flush()
 
     provider_id = uuid.uuid4()
@@ -268,7 +305,7 @@ async def _seed_minimal_task(session: AsyncSession, *, status: str = "QUEUED") -
             id=task_id,
             topic="t",
             status=status,
-            style_id=style_id,
+            style_version_id=style_version_id,
             llm_provider_config_id=provider_id,
             created_by=uuid.uuid4(),
         )

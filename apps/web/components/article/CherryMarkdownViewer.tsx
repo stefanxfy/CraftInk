@@ -44,6 +44,7 @@ import type Cherry from 'cherry-markdown';
 import 'cherry-markdown/dist/cherry-markdown.markdown.min.css';
 import 'cherry-markdown/dist/cherry-markdown.min.css';
 import { useEffect, useMemo, useRef } from 'react';
+import { injectHeadingAnchors } from '../../lib/article/headings';
 import { THEMES, type ThemeValue } from './ThemeSwitcher';
 
 /**
@@ -72,9 +73,12 @@ export interface CherryMarkdownViewerProps {
  *
  * - 空数组回退 `''`
  * - 段间用 `\n\n` 分隔（Markdown 自然段间距）
- * - anchor 是 `<a id="..." data-paragraph-id="..."></a>`，被 Cherry
+ * - 段落 anchor 是 `<a id="..." data-paragraph-id="..."></a>`，被 Cherry
  *   sanitizer 视作 inline HTML；`id` / `data-paragraph-id` 通过
  *   Cherry config 里的 `htmlAttrWhiteList` 放行
+ * - 标题 anchor 由 `injectHeadingAnchors` 注入到拼接后的 markdown 上：
+ *   每个 h2/h3 标题前插 `<a id="heading-{slug}"></a>`，让 TOC 能
+ *   `scrollIntoView` 跳到对应位置。slug 规则与 `TableOfContents` 共享。
  *
  * 注意：`id` 和 `data-paragraph-id` 直接来自 `paragraph_id` 字符串。
  * DOMPurify 也会过滤不安全的 attribute value，但 paragraph_id 来自
@@ -82,12 +86,13 @@ export interface CherryMarkdownViewerProps {
  */
 function joinParagraphs(paragraphs: ViewerParagraph[]): string {
   if (paragraphs.length === 0) return '';
-  return paragraphs
+  const joined = paragraphs
     .map(
       (p) =>
         `<a id="paragraph-${p.paragraph_id}" data-paragraph-id="${p.paragraph_id}"></a>\n\n${p.content_md}`,
     )
     .join('\n\n');
+  return injectHeadingAnchors(joined).markdown;
 }
 
 export function CherryMarkdownViewer({ paragraphs, theme = 'default' }: CherryMarkdownViewerProps) {

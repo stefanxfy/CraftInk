@@ -88,12 +88,13 @@ def reset_module_cache():
 
 
 @pytest.mark.asyncio
-async def test_list_returns_all_seven_keys() -> None:
+async def test_list_returns_all_eight_keys() -> None:
     repo = FakePromptRepo()
     res = await ListPromptsHandler(repo=repo).execute(ListPromptsCommand())
-    assert len(res.items) == 7
+    assert len(res.items) == 8
     keys = {row["key"] for row in res.items}
     assert "prompt.extract_style.system" in keys
+    assert "prompt.optimize_style.system" in keys
     assert "prompt.actor.format.rubric" in keys
     assert "prompt.actor.format.paragraph_mode" in keys
 

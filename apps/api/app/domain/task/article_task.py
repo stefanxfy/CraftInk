@@ -73,7 +73,15 @@ class ArticleTask(AggregateRoot):
     web_search_enabled: bool = False
     use_knowledge_base: bool = True
     selected_material_ids: list[uuid.UUID] = field(default_factory=list)
-    style_id: uuid.UUID | None = None
+    # 2026-07-29 reversal: a task pins a SPECIFIC style VERSION, not the
+    # style group. The drafting pipeline reads the version's `description`
+    # directly, so there is no second description field to drift out of
+    # sync (this is the structural fix for the B1 silent-empty-style
+    # bug class — see plan "AI Optimize + Writing Style Versions",
+    # §"Critical B1–B5 silent bugs"). Required: every task must pick a
+    # concrete current_version_id at create time; the application layer
+    # rejects with 409 if the style has no current version yet.
+    style_version_id: uuid.UUID | None = None
     llm_provider_config_id: uuid.UUID | None = None
     score_threshold_pass: int = 90
     # ReAct 分段生成开关。True = draft/rewrite 节点内部循环逐段生成 +
@@ -151,7 +159,7 @@ class ArticleTask(AggregateRoot):
         re-run with different inputs.
 
         The retry does not touch any other field — topic, params,
-        style/LLM provider, materials, reflection rounds all stay
+        style_version/LLM provider, materials, reflection rounds all stay
         intact. The caller is responsible for creating a new TaskRun
         with ``run_index = previous.run_index + 1`` and re-enqueuing
         the worker; this method only flips the status.

@@ -7,6 +7,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
+from app.domain.style.style import StyleVersion
 from app.domain.task.article_task import ArticleTask
 from app.domain.task.reflection import ReflectionRound
 from app.domain.task.stage import TaskRunStage
@@ -35,11 +36,35 @@ def task_from_orm(row) -> ArticleTask:
         web_search_enabled=row.web_search_enabled,
         use_knowledge_base=row.use_knowledge_base,
         selected_material_ids=[uuid.UUID(str(x)) for x in (row.selected_material_ids or [])],
-        style_id=row.style_id,
+        # 2026-07-29 reversal: tasks pin a SPECIFIC version, not a style.
+        # ``row.style_id`` no longer exists on ``ArticleTaskORM`` — was
+        # renamed to ``style_version_id`` by migration 0014. Reading the
+        # wrong column here would silently slip past type-checkers and
+        # produce an ArticleTask with a None style_version_id at runtime.
+        style_version_id=row.style_version_id,
         llm_provider_config_id=row.llm_provider_config_id,
         score_threshold_pass=row.score_threshold_pass,
         paragraph_mode=row.paragraph_mode,
         writing_guidance=row.writing_guidance or "",
+        created_by=row.created_by,
+    )
+
+
+def style_version_from_orm(row) -> StyleVersion:
+    """Map a ``WritingStyleVersionORM`` row to the domain entity.
+
+    Mirrors the inverse of ``StyleRepositoryImpl._hydrate_version``; kept
+    here so callers that materialise the entity outside the repository
+    (route handlers building response DTOs, tests, conftest seeds) stay
+    consistent with the canonical hydration path.
+    """
+    return StyleVersion(
+        id=row.id,
+        writing_style_id=row.writing_style_id,
+        description=row.description or "",
+        source=row.source,
+        version_label=row.version_label,
+        created_at=row.created_at,
         created_by=row.created_by,
     )
 

@@ -59,16 +59,26 @@ async def db_setup():
 
 async def _seed_task_and_run(session):
     """Insert a minimal ArticleTask + TaskRun with FKs satisfied and return
-    ``(task_id, run_id)``. Style is required (NOT NULL FK on ArticleTask);
-    the provider FK is nullable so we skip it."""
+    ``(task_id, run_id)``. After the 2026-07-29 reversal, a task pins a
+    STYLE VERSION (``style_version_id``), not the style group; we seed a
+    style + one version, point ``current_version_id`` at it, and pin
+    that version on the task. The provider FK is nullable so we skip it."""
     from app.adapters.persistence.style_repository import StyleRepositoryImpl
-    from app.domain.style.style import WritingStyle
+    from app.domain.style.style import WritingStyle, StyleVersion
 
-    style = WritingStyle(name="t-style", owner_id=uuid.uuid4(), description="")
-    await StyleRepositoryImpl(session).add_style(style)
+    style = WritingStyle(name="t-style", owner_id=uuid.uuid4())
+    version = StyleVersion(
+        writing_style_id=style.id,
+        description="t-version",
+        source="MANUAL",
+    )
+    style.current_version_id = version.id
+    repo = StyleRepositoryImpl(session)
+    await repo.add_style(style)
+    await repo.add_version(version)
     task = ArticleTask(
         topic="独立事务测试",
-        style_id=style.id,
+        style_version_id=version.id,
         llm_provider_config_id=None,
         created_by=uuid.uuid4(),
     )

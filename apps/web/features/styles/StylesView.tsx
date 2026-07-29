@@ -128,7 +128,11 @@ export function StylesView() {
                       ellipsis={{ rows: 2 }}
                       style={{ marginTop: 4, marginBottom: 0, whiteSpace: 'pre-wrap' }}
                     >
-                      {s.description || '——'}
+                      {/* 2026-07-29 reversal: description moved off the group
+                          row onto StyleVersion. List rows no longer carry it;
+                          Step 14 will surface a version badge / count here.
+                          Placeholder keeps the layout until then. */}
+                      {'——'}
                     </Paragraph>
                     <Text type="secondary" style={{ fontSize: 12 }}>
                       更新于 {new Date(s.updated_at).toLocaleString()}

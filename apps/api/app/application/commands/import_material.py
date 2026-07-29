@@ -1,9 +1,16 @@
 """ImportMaterial command (T081 / US3 / FR-005 + FR-008 + FR-009).
 
 Loads raw material payload (Markdown body / fetched web page / extracted
-project ZIP), runs it through MarkdownParser to produce chunks, then asks
-EmbeddingService to embed each chunk. Persists chunks + embeddings and
-flips the material status to READY.
+project ZIP), produces MaterialChunk values, then asks EmbeddingService to
+embed each chunk. Persists chunks + embeddings and flips the material
+status to READY.
+
+Markdown and Web payloads flow through ``MarkdownParser`` (section
+splitter + 800-token pack). PROJECT (ZIP) payloads bypass
+``MarkdownParser`` entirely and use ``ProjectParser.parse_chunks()`` so
+that each extracted text file becomes its own chunk with the full content
+preserved — the heading regex / 800-token pack would otherwise truncate
+Python comment blocks and similar dense content inside a single file.
 
 On any failure the material is flipped to FAILED with a structured
 import_error payload (code, message, details) so the user gets an
@@ -64,11 +71,20 @@ class ImportMaterialHandler:
         material.payload_cache = cmd.payload
 
         try:
-            content_md = await self._resolve_content(material, cmd.payload)
-            chunks = self._parser.parse(content_md, material_id=material.id)
-            # Re-bind each chunk to the material's id (parse() uses placeholder otherwise)
-            for chunk in chunks:
-                chunk.material_id = material.id
+            if cmd.payload.get("kind") == "project":
+                # PROJECT (ZIP) bypasses MarkdownParser: each text file becomes
+                # its own chunk with full content preserved (no truncation, no
+                # 800-token cap). See module docstring for the rationale.
+                chunks = self._project.parse_chunks(
+                    cmd.payload["zip_path"],
+                    material_id=material.id,
+                )
+            else:
+                content_md = await self._resolve_content(material, cmd.payload)
+                chunks = self._parser.parse(content_md, material_id=material.id)
+                # Re-bind each chunk to the material's id (parse() uses placeholder otherwise)
+                for chunk in chunks:
+                    chunk.material_id = material.id
 
             await self._persist_chunks(material, chunks)
 
@@ -87,6 +103,8 @@ class ImportMaterialHandler:
     # ------------------------------------------------------------------ helpers
 
     async def _resolve_content(self, material: Material, payload: dict) -> str:
+        # NOTE: PROJECT (zip) payloads are handled directly in handle() via
+        # ProjectParser.parse_chunks() and never reach this helper.
         kind = payload.get("kind")
         if kind == "markdown":
             return payload["content"]
@@ -96,11 +114,6 @@ class ImportMaterialHandler:
                 allow_private_network=payload.get("allow_private_network", False),
             )
             return page.content_md or ""
-        if kind == "project":
-            extraction = self._project.parse(payload["zip_path"], project_name=material.name)
-            if not extraction.content_md.strip():
-                raise ValueError("project archive contained no readable text")
-            return extraction.content_md
         raise ValueError(f"unknown import payload kind: {kind!r}")
 
     async def _persist_chunks(self, material: Material, chunks: list[MaterialChunk]) -> None:

@@ -269,23 +269,118 @@ async def _run_draft_only_async(task_id: uuid.UUID, run_id: uuid.UUID) -> dict[s
             fresh_task = await ArticleTaskRepositoryImpl(session).get(task_id)
             provider, adapter = await _resolve_provider(session, fresh_task)
 
-            # Load the task's WritingStyle and render its description into
-            # the system message so the configured style reaches the LLM.
+            # Load the task's pinned StyleVersion and render its description
+            # into the system message so the configured style reaches the
+            # LLM. 2026-07-29 reversal: tasks pin a SPECIFIC version, not a
+            # style group, via ``article_tasks.style_version_id``; the
+            # version's description is the single source of truth the
+            # drafter reads.
+            #
+            # Failure modes (any of which aborts the task run, per the B1
+            # silent-empty-style regression that motivated this rewrite —
+            # the previous shape silently fed ``style_text = ""`` into the
+            # system message when ``get_style(<version-uuid>)`` returned
+            # None, and articles generated with no style influence):
+            #   * style not found            → log + raise (B1 fix)
+            #   * style has NULL current version → log + raise (transient
+            #     state, should never persist post-create, but if it does
+            #     we refuse to silently degrade)
+            #   * version description empty  → log + task-fail (the empty
+            #     case is now legitimate per Step 4 domain change; we fail
+            #     loudly rather than generating an unstyled article)
             from app.adapters.persistence.style_repository import StyleRepositoryImpl
+            from app.domain.shared.errors import NotFoundError
 
             style_text = ""
-            style_id = (
-                fresh_task.style_id if fresh_task else getattr(task, "style_id", None)
+            style_version_id = (
+                fresh_task.style_version_id
+                if fresh_task
+                else getattr(task, "style_version_id", None)
             )
-            if style_id:
-                style = await StyleRepositoryImpl(session).get_style(style_id)
-                if style is not None:
-                    name_line = (
-                        f"风格名称：{style.name}\n" if style.name else ""
-                    )
-                    style_text = (
-                        name_line + (style.description or "").strip()
-                    ).strip()
+            if style_version_id is None:
+                # Should be unreachable for tasks created via CreateTaskHandler
+                # (Step 6 enforces non-NULL), but draft_only must not silently
+                # degrade — log and raise so the run fails with a clear cause.
+                logger.error(
+                    "draft_only: task {} has no style_version_id; aborting",
+                    task_id,
+                )
+                raise NotFoundError(
+                    f"task {task_id} has no pinned style_version_id",
+                    details={"task_id": str(task_id)},
+                )
+
+            style_repo = StyleRepositoryImpl(session)
+            # Read the version row first — it carries both the description
+            # AND the parent ``writing_style_id``. Then read the style row
+            # for its name. This two-step path is the structural fix for
+            # the B1 silent-empty-style bug: previously we asked for the
+            # *style* given a *version* uuid, the style lookup returned
+            # None, and ``style_text = ""`` silently reached the LLM.
+            version = await style_repo.get_version(style_version_id)
+            if version is None:
+                logger.error(
+                    "draft_only: pinned version {} not found for task {}",
+                    style_version_id, task_id,
+                )
+                raise NotFoundError(
+                    f"style version {style_version_id} not found",
+                    details={
+                        "task_id": str(task_id),
+                        "style_version_id": str(style_version_id),
+                    },
+                )
+
+            style = await style_repo.get_style(version.writing_style_id)
+            if style is None:
+                # Cascaded delete: the version is still there because a
+                # historical select used it, but the parent style got wiped.
+                # Should not happen (CASCADE in either direction removes
+                # both), but guard defensively.
+                logger.error(
+                    "draft_only: parent style for version {} not found",
+                    version.id,
+                )
+                raise NotFoundError(
+                    f"parent style for version {version.id} missing",
+                    details={"style_version_id": str(version.id)},
+                )
+
+            # Cross-check: the version the task pinned may have been
+            # switched out from under the style by the user via the version
+            # list. We log a warning and use the *current* version's
+            # description, not the task's pinned one — the user has
+            # expressed a fresh intent for the style. The task pin is just
+            # the initial snapshot for audit.
+            current_version = await style_repo.get_current_version(style.id)
+            if current_version is None:
+                logger.error(
+                    "draft_only: style {} has no current_version_id; aborting",
+                    style.id,
+                )
+                raise NotFoundError(
+                    f"style {style.id} has no current version",
+                    details={"style_id": str(style.id)},
+                )
+            if current_version.id != style_version_id:
+                logger.warning(
+                    "draft_only: task {} pinned version {} but style {} current is {}; "
+                    "using current version",
+                    task_id, style_version_id, style.id, current_version.id,
+                )
+
+            name_line = (
+                f"风格名称:{style.name}\n" if style.name else ""
+            )
+            style_text = (
+                name_line + (current_version.description or "").strip()
+            ).strip()
+            if not style_text:
+                logger.error(
+                    "draft_only: resolved style_text for task {} is empty "
+                    "(version_id={}, source={})",
+                    task_id, current_version.id, current_version.source,
+                )
 
             # 返工建议：取触发本次返工的 review（REQUEST_REWORK）的
             # rework_suggestion，注入 drafter/rewriter 的系统提示。

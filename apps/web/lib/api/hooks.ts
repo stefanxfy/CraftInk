@@ -12,6 +12,7 @@ import type {
   CreateDirectoryInput,
   CreateLlmProviderInput,
   CreateStyleInput,
+  CreateStyleVersionInput,
   CreateTaskInput,
   DirectoryDto,
   ExtractStyleInput,
@@ -26,6 +27,8 @@ import type {
   MaterialChunkDto,
   MaterialDto,
   MaterialSearchFilters,
+  OptimizeStyleInput,
+  OptimizeStyleResponse,
   PagedResult,
   ParagraphDto,
   PromptDetail,
@@ -42,6 +45,7 @@ import type {
   UpdatePromptInput,
   UpdateStyleInput,
   WritingStyle,
+  WritingStyleVersion,
 } from '../../types';
 import { apiClient, apiDelete, apiFormPost, apiGet, apiPatch, apiPost, apiPut } from './client';
 
@@ -58,6 +62,13 @@ export const KEYS = {
   articleDiff: (a: string, b: string) => ['article-versions', 'diff', a, b] as const,
   styles: () => ['styles'] as const,
   style: (id: string) => ['styles', id] as const,
+  /** 2026-07-29 reversal: per-style version list. The composite key
+   *  (styleId, versionId) is the cache leaf so a single-version
+   *  mutation can invalidate just that row without refetching the list.
+   *  The list query uses the (styleId) prefix. */
+  styleVersions: (styleId: string) => ['styles', styleId, 'versions'] as const,
+  styleVersion: (styleId: string, versionId: string) =>
+    ['styles', styleId, 'versions', versionId] as const,
   materials: (filters?: MaterialSearchFilters) => ['materials', filters ?? {}] as const,
   materialDetail: (id: string) => ['materials', id] as const,
   materialChunks: (id: string) => ['materials', id, 'chunks'] as const,
@@ -503,6 +514,103 @@ export function useExtractStyle() {
     mutationFn: async (input: ExtractStyleInput) =>
       apiPost<ExtractStyleResponse>('/styles/extract', input),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['styles'] }),
+  });
+}
+
+// ---------- style versions (2026-07-29 reversal) ----------
+//
+// Six hooks mirroring the four version routes + the optimize route:
+//   useStyleVersions        GET    /styles/{id}/versions
+//   useCreateStyleVersion   POST   /styles/{id}/versions
+//   useSetCurrentVersion    PATCH  /styles/{id}/versions/{vid}/current
+//   useDeleteStyleVersion   DELETE /styles/{id}/versions/{vid}
+//   useOptimizeStyle        POST   /styles/{id}/optimize   (pure LLM, no persist)
+//
+// Every version mutation invalidates BOTH the version list (KEYS.styleVersions)
+// AND the style detail (KEYS.style) because the detail's ``current_version``
+// snapshot depends on which version is current. The list (KEYS.styles) is only
+// invalidated on pointer changes (set-current / delete) since the list row
+// itself doesn't carry version data — but the current badge could.
+
+/**
+ * List a style's versions, newest first. The 404 on a wrong style id is
+ * surfaced as a React Query error so the caller can show "风格不存在" rather
+ * than an empty list that looks like "风格还没有版本".
+ */
+export function useStyleVersions(styleId: string) {
+  return useQuery({
+    queryKey: KEYS.styleVersions(styleId),
+    queryFn: async () =>
+      apiGet<WritingStyleVersion[]>(`/styles/${styleId}/versions`),
+    enabled: Boolean(styleId),
+  });
+}
+
+/**
+ * POST /styles/{id}/versions — materialise a new version row. Used by both
+ * the AI-optimize confirm flow (source='AI') and direct UI creation
+ * (source='MANUAL'). ``set_as_current`` defaults true server-side.
+ */
+export function useCreateStyleVersion(styleId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: CreateStyleVersionInput) =>
+      apiPost<WritingStyleVersion>(`/styles/${styleId}/versions`, input),
+    onSuccess: () => {
+      // New version ⇒ version list + style detail (current_version may
+      // have flipped). The group list row is unchanged unless
+      // set_as_current (handled server-side; detail refetch picks it up).
+      qc.invalidateQueries({ queryKey: KEYS.styleVersions(styleId) });
+      qc.invalidateQueries({ queryKey: KEYS.style(styleId) });
+    },
+  });
+}
+
+/**
+ * PATCH /styles/{id}/versions/{vid}/current — switch the preferred
+ * version. Invalidates detail + list so the current badge moves on the
+ * style card too.
+ */
+export function useSetCurrentVersion(styleId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (versionId: string) =>
+      apiPatch<{ ok: boolean }>(`/styles/${styleId}/versions/${versionId}/current`),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: KEYS.style(styleId) });
+      qc.invalidateQueries({ queryKey: KEYS.styles() });
+    },
+  });
+}
+
+/**
+ * DELETE /styles/{id}/versions/{vid} — guarded delete (server-side
+ * 5-layer guard returns 404/409 with friendly messages). Invalidates the
+ * version list + detail; the list row is unaffected.
+ */
+export function useDeleteStyleVersion(styleId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (versionId: string) =>
+      apiDelete<void>(`/styles/${styleId}/versions/${versionId}`),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: KEYS.styleVersions(styleId) });
+      qc.invalidateQueries({ queryKey: KEYS.style(styleId) });
+    },
+  });
+}
+
+/**
+ * POST /styles/{id}/optimize — pure LLM call, NO persist. Returns the
+ * candidate ``suggested_description`` for the UI to preview + edit.
+ * The caller commits via ``useCreateStyleVersion`` with source='AI' and
+ * the user's ``set_as_current`` checkbox value. Does NOT invalidate any
+ * query keys — the optimize call writes nothing.
+ */
+export function useOptimizeStyle(styleId: string) {
+  return useMutation({
+    mutationFn: async (input: OptimizeStyleInput) =>
+      apiPost<OptimizeStyleResponse>(`/styles/${styleId}/optimize`, input),
   });
 }
 
