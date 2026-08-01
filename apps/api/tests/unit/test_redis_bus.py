@@ -309,3 +309,55 @@ async def test_bridge_stop_is_idempotent_and_clean() -> None:
     await bridge.stop()
     assert fake.pubsub_obj.closed
     assert fake.pubsub_obj.punsubscribed
+
+
+# ------------------------------------------------------------------
+# Cross-loop resilience (celery worker) — 2026-08-01
+# ------------------------------------------------------------------
+
+
+def test_publisher_survives_consecutive_asyncio_runs(monkeypatch) -> None:
+    """celery worker runs each task in a throwaway ``asyncio.run`` loop; the
+    producer must not blow up with ``Event loop is closed`` by reusing a
+    loop-bound client across the second loop. A loop-capturing fake stands
+    in for real redis-py (which binds each connection to its first loop).
+
+    Pre-fix: ``get_redis()`` returned a module singleton → the second
+    ``asyncio.run`` reused a client bound to the first (closed) loop →
+    ``RuntimeError: Event loop is closed`` from ``await client.publish``.
+    Post-fix: worker mode returns a fresh client per call, so each publish
+    binds its own loop. This fake forces that fresh-per-call shape and
+    asserts neither publish raises.
+
+    Sync test (not ``@pytest.mark.asyncio``) on purpose — ``asyncio.run``
+    cannot be called from inside a running loop.
+    """
+    monkeypatch.setenv("CRAFTINK_CELERY_WORKER", "1")
+
+    class _LoopBoundFake:
+        """Records the loop it first saw; raises if awaited on a different
+        loop — mimicking redis-py's behaviour on a closed loop."""
+
+        def __init__(self) -> None:
+            self._bound: asyncio.AbstractEventLoop | None = None
+
+        async def publish(self, channel: str, payload: str) -> int:
+            cur = asyncio.get_running_loop()
+            if self._bound is None:
+                self._bound = cur
+            elif self._bound is not cur:
+                raise RuntimeError("Event loop is closed")
+            return 1
+
+    import app.infrastructure.redis.client as rc
+
+    monkeypatch.setattr(rc, "get_redis", lambda: _LoopBoundFake())
+
+    from app.infrastructure.events.redis_bus import RedisEventPublisher
+
+    async def _publish_once() -> None:
+        await RedisEventPublisher().publish("task:x", {"type": "T"})
+
+    # Two throwaway loops, like celery prefork dispatching two tasks.
+    asyncio.run(_publish_once())  # loop A
+    asyncio.run(_publish_once())  # loop B — pre-fix raised here

@@ -5,6 +5,7 @@ import {
   App as AntApp,
   Button,
   Card,
+  Checkbox,
   Form,
   Input,
   InputNumber,
@@ -27,6 +28,7 @@ import {
 } from '../../lib/api/hooks';
 import type { VersionReviewDto } from '../../lib/api/hooks';
 import { extractReflection } from '../../lib/llm/reflection';
+import { DiagnoseStyleFields } from '../style/DiagnoseStyleFields';
 
 const { Title, Text, Paragraph } = Typography;
 
@@ -38,7 +40,24 @@ interface ReviewFormShape {
   decision: 'APPROVE' | 'REQUEST_REWORK';
   rework_suggestion?: string;
   requested_reflection_rounds?: number;
+  /** Rework run's LLM provider (written onto task). Separate from the
+   *  diagnose-specific override below — rework vs. diagnosis can use
+   *  different models. */
   llm_provider_config_id?: string;
+  /** P5: opt-in to async style diagnosis on rework. */
+  diagnose_style?: boolean;
+  /** P5: human-selected paragraph anchors ([] = full text). */
+  diagnose_paragraph_ids?: string[];
+  /** AC-14 — the WritingStyleVersion whose description is the diagnosis
+   *  baseline. Defaults to the task pin; picker offers all versions. */
+  diagnose_style_version_id?: string;
+  /** US5 self-evolving — per-call provider override for the diagnosis
+   *  task ONLY (the rework run keeps the model picked above). */
+  diagnose_llm_provider_id?: string;
+  /** US5 self-evolving — per-call thinking-mode override for the
+   *  diagnosis task ONLY. Gated on a provider being chosen (mirrors
+   *  ExtractStyleModal / StageTimeline::DiagnoseStyleButton). */
+  diagnose_enable_thinking?: boolean;
 }
 
 interface Props {
@@ -48,6 +67,11 @@ interface Props {
   maxReflectionRounds: number;
   /** 本次任务的 LLM 服务商 id — 返工时作为模型下拉的默认值。 */
   llmProviderConfigId: string | null;
+  /** AC-14 — the task's writing style group id (drives the baseline-version
+   *  picker). Optional for backward compat; when absent the picker is hidden. */
+  styleId?: string;
+  /** AC-14 — the version the task PINNED at create-time; the picker's default. */
+  pinnedStyleVersionId?: string;
 }
 
 export function ReviewPanel({
@@ -55,6 +79,8 @@ export function ReviewPanel({
   taskStatus,
   maxReflectionRounds,
   llmProviderConfigId,
+  styleId,
+  pinnedStyleVersionId,
 }: Props) {
   const { message } = AntApp.useApp();
   const submitReview = useSubmitReview(versionId);
@@ -155,12 +181,28 @@ export function ReviewPanel({
       rework_suggestion: values.rework_suggestion,
       requested_reflection_rounds: values.requested_reflection_rounds ?? maxReflectionRounds,
     });
+    const diagnoseStyle = values.diagnose_style ?? false;
     await requestRework.mutateAsync({
       requested_reflection_rounds: values.requested_reflection_rounds ?? maxReflectionRounds,
       rework_suggestion: values.rework_suggestion,
       llm_provider_config_id: values.llm_provider_config_id,
+      diagnose_style: diagnoseStyle,
+      // Only send the selected paragraph ids when diagnosis is on; null = full text.
+      diagnose_paragraph_ids: diagnoseStyle ? values.diagnose_paragraph_ids ?? [] : null,
+      // US5 self-evolving — per-call provider+thinking overrides for the
+      // diagnosis task only. null vs. undefined is intentional: null →
+      // JSON "null" → backend treats as "no override" (today's path).
+      diagnose_provider_id: diagnoseStyle ? values.diagnose_llm_provider_id ?? null : null,
+      diagnose_enable_thinking: diagnoseStyle ? values.diagnose_enable_thinking ?? null : null,
+      // AC-14 — forward the chosen baseline version id (or fall back to the
+      // task pin). null/undefined → worker uses the task pin.
+      diagnose_style_version_id: diagnoseStyle
+        ? values.diagnose_style_version_id ?? pinnedStyleVersionId ?? null
+        : null,
     });
-    void message.success('已发起返工，进入新一轮反思/重写');
+    void message.success(
+      '已发起返工' + (diagnoseStyle ? '，风格诊断将在后台进行' : '，进入新一轮反思/重写'),
+    );
   };
 
   return (
@@ -194,6 +236,8 @@ export function ReviewPanel({
           decision: 'APPROVE',
           requested_reflection_rounds: maxReflectionRounds,
           llm_provider_config_id: llmProviderConfigId ?? undefined,
+          diagnose_style_version_id: pinnedStyleVersionId,
+          diagnose_enable_thinking: false,
         }}
         onFinish={onSubmit}
       >
@@ -271,6 +315,27 @@ export function ReviewPanel({
                   label: `${p.display_name}（${p.model_name}）`,
                 }))}
               />
+            </Form.Item>
+
+            <Form.Item name="diagnose_style" valuePropName="checked">
+              <Checkbox>诊断并进化写作风格（返工后异步分析根因，生成进化建议）</Checkbox>
+            </Form.Item>
+            {/* Diagnose-on fields — only shown when diagnosis is opted in.
+                The whole block (baseline picker + paragraph evidence +
+                per-call provider/thinking overrides) lives in the shared
+                ``DiagnoseStyleFields`` so the standalone diagnose Modal in
+                StageTimeline can't drift from this rework form. US5
+                self-evolving lets the reviewer route the diagnosis through a
+                different model than the rework run. */}
+            <Form.Item
+              noStyle
+              shouldUpdate={(prev, cur) => prev.diagnose_style !== cur.diagnose_style}
+            >
+              {({ getFieldValue }) =>
+                getFieldValue('diagnose_style') ? (
+                  <DiagnoseStyleFields styleId={styleId} versionId={versionId} />
+                ) : null
+              }
             </Form.Item>
           </>
         ) : null}

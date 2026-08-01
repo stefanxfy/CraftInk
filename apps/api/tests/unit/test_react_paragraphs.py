@@ -30,6 +30,27 @@ def _seed(topic: str = "测试主题") -> list:
     return [HumanMessage(content=f"主题：{topic}")]
 
 
+def test_merge_usage_sums_cached_tokens_across_segments() -> None:
+    """_merge_usage must total cached_tokens (not just prompt/completion)
+    so a paragraph-mode stage's 缓存率 reflects the whole loop. ``None``
+    entries (a segment whose usage_from returned None) are skipped."""
+    from app.infrastructure.langgraph.nodes._react_paragraphs import _merge_usage
+
+    merged = _merge_usage([
+        {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+         "cached_tokens": 40, "elapsed_ms": 500},
+        {"prompt_tokens": 150, "completion_tokens": 30, "total_tokens": 180,
+         "cached_tokens": 60, "elapsed_ms": 700},
+        None,
+    ])
+    assert merged is not None
+    assert merged["prompt_tokens"] == 250
+    assert merged["completion_tokens"] == 50
+    assert merged["total_tokens"] == 300
+    assert merged["cached_tokens"] == 100
+    assert merged["elapsed_ms"] == 1200
+
+
 @pytest.mark.asyncio
 async def test_draft_loop_produces_sequential_stable_ids() -> None:
     paragraphs, ai, usage = await react_generate_paragraphs(
@@ -48,10 +69,11 @@ async def test_draft_loop_produces_sequential_stable_ids() -> None:
     # 聚合 AIMessage 形状与 DraftArticle tool_call 一致 (对下游透明)
     assert ai.tool_calls[0]["name"] == "DraftArticle"
     assert len(ai.tool_calls[0]["args"]["paragraphs"]) == 3
-    # usage 累加 (FR-020)
+    # usage 累加 (FR-020); cached_tokens 键始终存在 (deterministic 无 cache → 0)
     assert usage is not None
     assert usage["prompt_tokens"] > 0
     assert usage["completion_tokens"] > 0
+    assert usage["cached_tokens"] >= 0
 
 
 @pytest.mark.asyncio

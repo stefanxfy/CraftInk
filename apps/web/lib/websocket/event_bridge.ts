@@ -127,6 +127,38 @@ export function useTaskEvents(
         }
       }
 
+      // 发布 (PUBLISH_*): PublishJob 状态变化 → invalidate 单 job + 列表 (进度刷新)。
+      // 事件挂 task WS 流 (task COMPLETED 后 WS 仍连, design §7.3); 轮询兜底。
+      // 2026-08-01: 顺手修旧缺口 —— KEYS.publishJobs(taskId, versionId) 列表 endpoint
+      // 此前只靠 usePublishRender/usePublishConfirm mutation invalidate, WS 路径
+      // 漏; 三阶段流水线要求 publish/preprocess/render/oneclick 都失效列表,
+      // 否则前端轮询间隔外看到陈旧 job。
+      if (
+        env.type === 'PUBLISH_PREPROCESS_STARTED' ||
+        env.type === 'PUBLISH_PREPROCESS_DONE' ||
+        env.type === 'PUBLISH_PREPROCESS_FAILED' ||
+        env.type === 'PUBLISH_RENDERED' ||
+        env.type === 'PUBLISH_BEAUTIFIED' ||
+        env.type === 'PUBLISH_DONE' ||
+        env.type === 'PUBLISH_FAILED'
+      ) {
+        const payload = env.payload as
+          | { publish_job_id?: string; article_version_id?: string }
+          | null;
+        const jobId = payload?.publish_job_id;
+        const versionId = payload?.article_version_id;
+        if (jobId) {
+          qc.invalidateQueries({ queryKey: ['publish', 'jobs', jobId] });
+        }
+        // 列表 endpoint (KEYS.publishJobs) key 含 taskId + versionId 两段;
+        // env.task_id 是 WS envelope 顶层字段 (不在 payload).
+        if (env.task_id && versionId) {
+          qc.invalidateQueries({
+            queryKey: ['tasks', env.task_id, 'article-versions', versionId, 'publish', 'jobs'],
+          });
+        }
+      }
+
       // 分段生成 (paragraph_mode=True): 每段就绪即累积到 stream 缓存,前端
       // StageArticlePreview 逐段浮现。version 在拼完后才创建,故按 run_id 累积;
       // DRAFT_GENERATED/STAGE_COMPLETED 后用 useParagraphs(version_id) 对账。
@@ -154,6 +186,41 @@ export function useTaskEvents(
       if (env.type === 'REVIEW_SUBMITTED' && env.run_id) {
         qc.invalidateQueries({ queryKey: ['tasks', taskId, 'runs', env.run_id, 'stages'] });
         qc.invalidateQueries({ queryKey: ['observability', taskId] });
+      }
+
+      // Self-evolving style: backend ``diagnose_style`` worker fans out
+      // STYLE_DIAGNOSIS_COMPLETED *after* the proposal row commits, so any
+      // refetch triggered by this event will see the PENDING proposal. We
+      // MUST invalidate both the proposals list AND the versions list:
+      //   - proposals drives the review queue card;
+      //   - versions drives the diff right-column
+      //     (``StyleEvolutionProposals`` looks up
+      //      ``versions.find(v => v.id === p.proposed_version_id)`` to show
+      //      the candidate description against the current one). STYLE root
+      //      cause creates a dormant AI version, so without invalidating
+      //      versions the card appears with an empty diff.
+      if (env.type === 'STYLE_DIAGNOSIS_COMPLETED') {
+        const p = env.payload as { style_id?: string; proposed_version_id?: string | null } | null;
+        if (p?.style_id) {
+          void qc.invalidateQueries({ queryKey: ['styles', p.style_id, 'evolution', 'proposals'] });
+          if (p.proposed_version_id) {
+            void qc.invalidateQueries({ queryKey: ['styles', p.style_id, 'versions'] });
+          }
+        }
+      }
+
+      // 人工改正文:后端在 PATCH 成功时发 ARTICLE_BODY_EDITED 事件,带
+      // article_version_id。多端/多 tab 打开同一任务时,本端 mutation 已
+      // 自己的 invalidate,但其他端必须靠 WS 同步。payload 取与 REFLECTION
+      // 等事件同一约定 ``env.payload.article_version_id``。
+      if (env.type === 'ARTICLE_BODY_EDITED') {
+        const payloadVersionId = (env.payload as { article_version_id?: string } | null)
+          ?.article_version_id;
+        if (payloadVersionId) {
+          void qc.invalidateQueries({
+            queryKey: ['article-versions', payloadVersionId, 'paragraphs'],
+          });
+        }
       }
 
       if (TERMINAL_EVENT_TYPES.has(env.type)) {

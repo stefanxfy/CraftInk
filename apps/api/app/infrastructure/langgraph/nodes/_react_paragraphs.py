@@ -67,6 +67,7 @@ def _merge_usage(usages: list[dict[str, Any] | None]) -> dict[str, int] | None:
         "prompt_tokens": sum(int(u.get("prompt_tokens", 0)) for u in clean),
         "completion_tokens": sum(int(u.get("completion_tokens", 0)) for u in clean),
         "total_tokens": sum(int(u.get("total_tokens", 0)) for u in clean),
+        "cached_tokens": sum(int(u.get("cached_tokens", 0)) for u in clean),
         "elapsed_ms": sum(int(u.get("elapsed_ms", 0)) for u in clean),
     }
 

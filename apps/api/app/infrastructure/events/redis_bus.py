@@ -69,8 +69,14 @@ class RedisEventPublisher:
     async def publish(self, topic: str, envelope: dict[str, Any]) -> None:
         channel = f"{_CHANNEL_PREFIX}{topic}"
         payload = json.dumps(envelope, ensure_ascii=False)
+        client = self._client()
+        # No loop-boundary check needed: ``get_redis()`` already hands the
+        # celery worker a fresh per-call client (bound to the current loop),
+        # and the web process reuses one long-lived singleton. The old
+        # ``_client_bound_to_closed_loop`` detector here was dead code on
+        # redis-py 6.x (no ``pool._lookups``) — removed alongside this branch.
         try:
-            await self._client().publish(channel, payload)
+            await client.publish(channel, payload)
         except Exception as exc:  # noqa: BLE001 — best-effort, must not break the run
             logger.warning(
                 "RedisEventPublisher: publish failed (topic={}): {}", topic, exc

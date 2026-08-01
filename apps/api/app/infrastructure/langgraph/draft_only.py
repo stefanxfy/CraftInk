@@ -37,10 +37,24 @@ from app.infrastructure.langgraph.state_graph import run_reflection_graph
 _ERR_DRAFT_GENERATION_FAILED = "DRAFT_GENERATION_FAILED"
 
 
-async def _resolve_provider(session, task) -> tuple[Any, ProviderAdapter]:
+async def _resolve_provider(
+    session,
+    task,
+    *,
+    override_provider_id: uuid.UUID | None = None,
+    enable_thinking: bool | None = None,
+) -> tuple[Any, ProviderAdapter]:
     """Resolve the langchain ``BaseChatModel`` for a run.
 
-    Resolution order (US5 refactor — Step 15):
+    Resolution order (US5 refactor — Step 15), with NEW per-call overrides
+    for diagnose-style / rework-diagnose fan-outs:
+
+      0. ``override_provider_id is not None`` (NEW, diagnose-style) →
+         short-circuit: fetch + validate the explicit config (404 on miss,
+         422 on inactive) and ``LlmProviderFactory.build_chat_model`` it.
+         Used when the caller wants a provider other than the task's
+         pinned config — for example the diagnose-style modal letting the
+         human pick a different LLM for the diagnosis call.
       1. ``settings.llm_mode == "deterministic"`` → ``DeterministicChatModel``
          (tests / offline).
       2. ``task.llm_provider_config_id is None`` → ``DeterministicChatModel``
@@ -48,38 +62,103 @@ async def _resolve_provider(session, task) -> tuple[Any, ProviderAdapter]:
       3. config row missing (deleted) → ``DeterministicChatModel`` (don't crash
          on stale FK).
       4. otherwise → ``LlmProviderFactory.build_chat_model(config)`` builds a
-         real ``ChatOpenAI`` (MinMax / GLM / CUSTOM).
+         real ``ChatOpenAI`` (MiniMax / GLM / CUSTOM).
 
-    A real provider that fails to decrypt its key raises
-    ``SecurityError``; the LLM invoking upstream raises ``ProviderError``
-    via translate_llm_error — both propagate out of this function and
-    bubble to ``_run_draft_only_async``'s except block, which fails the task
-    + emits TASK_FAILED. We deliberately do NOT fall back to the stand-in on
-    a real-provider failure — a silent fallback would mask a broken LLM
-    config and emit stand-in articles as if they were real.
+    After resolution, when ``enable_thinking is not None`` the resolved
+    chat_model is ``bind()``-wrapped with
+    ``extra_body={"thinking": thinking_override_payload(...)}`` (NEW).
+    ``True`` → preset-mapped "on" payload; ``False`` → universal
+    ``{"type":"disabled"}``; ``None`` → no bind (preserves the
+    construction-time payload baked from ``config.thinking_enabled``).
+    This mirrors ``commands/extract_style._invoke_llm`` /
+    ``commands/optimize_style.handle`` so diagnose-style gets the same
+    per-call semantics without each handler re-implementing the bind.
+    On ``DeterministicChatModel`` the bind is a no-op (the stand-in does
+    not consume ``extra_body``); the function still succeeds.
+
+    A real provider that fails to decrypt its key raises ``SecurityError``;
+    the LLM invoking upstream raises ``ProviderError`` via
+    ``translate_llm_error`` — both propagate out of this function and
+    bubble to ``_run_draft_only_async``'s except block, which fails the
+    task + emits TASK_FAILED. We deliberately do NOT fall back to the
+    stand-in on a real-provider failure — a silent fallback would mask a
+    broken LLM config and emit stand-in articles as if they were real.
+
+    Backward compatibility: passing no kwargs preserves today's
+    resolution order and returns the same tuple type (chat_model, adapter).
+    All call sites outside this module that previously called
+    ``_resolve_provider(session, task)`` keep working unchanged.
     """
-    from app.core.settings import get_settings
-
-    if get_settings().llm_mode == "deterministic":
-        return DeterministicChatModel(), DEFAULT_ADAPTER
-
-    config_id = getattr(task, "llm_provider_config_id", None)
-    if config_id is None:
-        return DeterministicChatModel(), DEFAULT_ADAPTER
-
     from app.adapters.llm.factory import LlmProviderFactory
+    from app.adapters.llm.presets import thinking_override_payload
     from app.adapters.persistence.llm_repository import LlmProviderRepositoryImpl
+    from app.core.settings import get_settings
+    from app.domain.shared.errors import NotFoundError, ValidationError
 
-    config = await LlmProviderRepositoryImpl(session).get(config_id)
-    if config is None:
-        logger.warning(
-            "draft_only: llm_provider_config {} not found for task {}; "
-            "falling back to deterministic stand-in",
-            config_id, getattr(task, "id", None),
-        )
-        return DeterministicChatModel(), DEFAULT_ADAPTER
+    def _apply_thinking_bind(
+        model: Any, preset_key: str | None
+    ) -> Any:
+        """Inline binder: ``bind(extra_body={"thinking": payload})`` when
+        ``enable_thinking`` is explicit. ``None`` → no bind (preserves the
+        construction-time default). The DeterministicChatModel stand-in
+        accepts the bind but its ``invoke`` ignores ``extra_body``."""
+        if enable_thinking is None:
+            return model
+        payload = thinking_override_payload(enable_thinking, preset_key)
+        if payload is None:
+            return model
+        return model.bind(extra_body={"thinking": payload})
 
-    return LlmProviderFactory().build_chat_model(config), get_adapter(config.preset_key)
+    chat_model: Any
+    adapter: ProviderAdapter
+    preset_key_for_bind: str | None
+
+    # --- Path 0: explicit per-call provider override (diagnose-style) ---
+    if override_provider_id is not None:
+        config = await LlmProviderRepositoryImpl(session).get(override_provider_id)
+        if config is None:
+            raise NotFoundError(
+                f"llm_provider_config {override_provider_id} not found",
+                details={"override_provider_id": str(override_provider_id)},
+            )
+        if not config.is_active:
+            raise ValidationError(
+                f"llm_provider_config {override_provider_id} is inactive",
+                details={"override_provider_id": str(override_provider_id)},
+            )
+        chat_model = LlmProviderFactory().build_chat_model(config)
+        adapter = get_adapter(config.preset_key)
+        preset_key_for_bind = config.preset_key
+        return _apply_thinking_bind(chat_model, preset_key_for_bind), adapter
+
+    # --- Paths 1-4: backward-compatible task-pinned resolution ---
+    if get_settings().llm_mode == "deterministic":
+        chat_model = DeterministicChatModel()
+        adapter = DEFAULT_ADAPTER
+        preset_key_for_bind = None
+    else:
+        config_id = getattr(task, "llm_provider_config_id", None)
+        if config_id is None:
+            chat_model = DeterministicChatModel()
+            adapter = DEFAULT_ADAPTER
+            preset_key_for_bind = None
+        else:
+            config = await LlmProviderRepositoryImpl(session).get(config_id)
+            if config is None:
+                logger.warning(
+                    "draft_only: llm_provider_config {} not found for task {}; "
+                    "falling back to deterministic stand-in",
+                    config_id, getattr(task, "id", None),
+                )
+                chat_model = DeterministicChatModel()
+                adapter = DEFAULT_ADAPTER
+                preset_key_for_bind = None
+            else:
+                chat_model = LlmProviderFactory().build_chat_model(config)
+                adapter = get_adapter(config.preset_key)
+                preset_key_for_bind = config.preset_key
+
+    return _apply_thinking_bind(chat_model, preset_key_for_bind), adapter
 
 
 # Task-level long-term memory soft cap (chars). When exceeded we drop OLDEST

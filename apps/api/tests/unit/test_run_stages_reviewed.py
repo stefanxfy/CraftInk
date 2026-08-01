@@ -114,6 +114,11 @@ async def test_reviewed_node_appended_on_approve(session):
     assert rs["rework_suggestion"] is None
     # created_at is populated from the review row so the UI can stamp time.
     assert reviewed["created_at"] is not None
+    # Synthetic REVIEWED node has no LLM token usage (human review, not a
+    # model call) — token fields are null so the UI omits the token chip.
+    assert reviewed["prompt_tokens"] is None
+    assert reviewed["total_tokens"] is None
+    assert reviewed["cached_tokens"] is None
 
 
 @pytest.mark.asyncio
@@ -152,3 +157,33 @@ async def test_no_reviewed_node_when_version_has_no_review(session):
     await session.commit()
     result = await list_run_stages(task_id, run_id, session)
     assert [d["stage_type"] for d in result["data"]] == ["REVIEW"]
+
+
+@pytest.mark.asyncio
+async def test_stage_token_fields_returned(session):
+    """list_run_stages surfaces the four token columns on persisted stages
+    so the timeline can render token consumption beside the elapsed time."""
+    run_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    session.add(
+        TaskRunStageORM(
+            id=uuid.uuid4(),
+            run_id=run_id,
+            task_id=task_id,
+            stage_key="DRAFT",
+            stage_type="DRAFT",
+            status="COMPLETED",
+            prompt_tokens=1234,
+            completion_tokens=821,
+            total_tokens=2055,
+            cached_tokens=617,
+            elapsed_ms=12300,
+        )
+    )
+    await session.commit()
+    result = await list_run_stages(task_id, run_id, session)
+    draft = result["data"][0]
+    assert draft["prompt_tokens"] == 1234
+    assert draft["completion_tokens"] == 821
+    assert draft["total_tokens"] == 2055
+    assert draft["cached_tokens"] == 617

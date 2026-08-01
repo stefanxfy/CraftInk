@@ -263,28 +263,29 @@ def test_system_principle_kb_boundary_appears_for_every_actor() -> None:
         )
 
 
-def test_system_principle_segment_is_last_after_output_method() -> None:
-    """The 系统级原则 segment must be the LAST segment in the system prompt
-    (after output-method). This is what gives it the highest weight with
-    the model. The position is critical — placing it earlier would let
-    the KB content override it (regression for 2026-07-22 18:01:47)."""
+def test_system_principle_in_stable_layer_output_method_last() -> None:
+    """优化点 1（缓存友好重排）：系统级原则（KB 边界）位于稳定前缀层——在
+    task_memory / 角色行 / 输出方式等差异层**之前**，让不同角色共享缓存前缀；
+    输出方式是最后一段（紧邻 user message，recency 强化 tool_call）。
+
+    KB 边界从原"最后"挪到稳定层，是有意牺牲一点 recency 换缓存命中（见
+    docs/llm-token-usage-diagnosis 优化点 1）。它仍是明确硬规则，LLM 仍能
+    遵守；2026-07-22 的 content_md 格式回归保护已由 schema description +
+    test_schema_content_md 独立把守，不依赖此段在末尾。"""
     for role in (role_for_drafter(), role_for_reflector(), role_for_rewriter()):
         msg = build_system_message(_state(), role)
-        # Locate the output-method segment and the principle segment.
         out_idx = msg.rfind("输出方式：调用 ")
-        # The principle segment mentions "系统级原则" / "引用材料约定".
-        # Search for the latter (it is the actual block title).
         principle_idx = msg.find("引用材料约定")
         assert out_idx >= 0, f"output-method segment must exist (role={role})"
         assert principle_idx >= 0, f"principle segment must exist (role={role})"
-        assert principle_idx > out_idx, (
-            f"principle segment must come AFTER output-method (role={role}); "
-            f"got out_idx={out_idx}, principle_idx={principle_idx}"
+        # KB 边界在稳定层（差异层之前），不再在 output-method 之后
+        assert principle_idx < out_idx, (
+            f"principle (stable layer) must come BEFORE output-method "
+            f"(role={role}); got out_idx={out_idx}, principle_idx={principle_idx}"
         )
-        # And it must be the very last segment — the principle block ends
-        # with '嵌入此字段。' (drafter/rewriter) or similar close.
-        assert principle_idx > msg.rfind("评分") if "评分" in msg else True, (
-            f"principle must come after reflector rubric (role={role})"
+        # 输出方式是最后一段（recency 强化 tool_call）
+        assert msg.rstrip().endswith("结构化工具产出结果。"), (
+            f"output-method must be the last segment (role={role})"
         )
 
 

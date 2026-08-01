@@ -23,6 +23,7 @@ the draft body rendered empty until a manual page refresh. The "实时阶段
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from typing import Any
 
@@ -39,6 +40,34 @@ from app.domain.task.task_run import ArticleVersion
 from app.infrastructure.db.models import ArticleVersionORM
 
 logger = logging.getLogger(__name__)
+
+
+#: 段落分隔符契约:人工编辑入口 ``PATCH /article-versions/{id}/body`` 用
+#: ``\n\n`` 切段(``articles.py::_split_markdown_paragraphs``),前端预填用
+#: ``\n\n`` 拼段(``EditArticleBodyButton::paragraphsToMarkdown``)。二者互逆的
+#: **前提是「单段 content_md 内部不含 \n\n」**——一旦 LLM 在一段里输出空行
+#: (段内 loose list / 引用块 / 代码块前后,或模型直接分段),join→split 往返就会
+#: 把这一段误切成多段,导致编辑后段落数膨胀。本函数在落库前把段内连续空行
+#: 压成单换行,从源头守住契约。
+#:
+#: 代价:markdown 代码块(``` ```)内部的空行也会被压平。这是可接受的——段落
+#: 领域模型的语义本就是「一段 = 一个不含空行的 markdown 块」,需要多块结构时
+#: 应拆成多个 Paragraph,而非塞进单段。
+_BLANK_LINE_RE = re.compile(r"\n{2,}")
+_CRLF_RE = re.compile(r"\r\n?")
+
+
+def _normalize_paragraph_content(raw: str) -> str:
+    """规整单段 ``content_md``:跨平台换行归一 + 连续空行压成单换行 + strip。
+
+    是编辑入口 ``_split_markdown_paragraphs`` 的逆运算前提:保证段内不含
+    ``\n\n``,使 ``paragraphsToMarkdown → _split_markdown_paragraphs`` 往返
+    段落数恒定(见上方模块级契约注释)。
+    """
+    crlf_stripped = _CRLF_RE.sub("\n", raw)
+    collapsed = _BLANK_LINE_RE.sub("\n", crlf_stripped)
+    return collapsed.strip()
+
 
 
 async def _next_version_index(session: AsyncSession, task_id: uuid.UUID) -> int:
@@ -148,7 +177,7 @@ async def persist_article_version(
                 article_version_id=version.id,
                 paragraph_id=stable,
                 ordinal=index,
-                content_md=p.get("content_md") or "",
+                content_md=_normalize_paragraph_content(p.get("content_md") or ""),
             )
             await paragraph_repo.add(para)
             await session.flush()

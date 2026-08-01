@@ -100,6 +100,20 @@ class _FakeLlmRepo:
         return object() if config_id in self._existing else None
 
 
+class _FakeStyleRepo:
+    """Minimal fake — only ``get_version`` is exercised by the diagnose
+    baseline resolution (AC-14). Returns the seeded ``StyleVersion`` or
+    ``None``; records requested ids so tests can assert lookup order."""
+
+    def __init__(self, versions: dict[uuid.UUID, Any] | None = None) -> None:
+        self._versions = versions or {}
+        self.requested_ids: list[uuid.UUID] = []
+
+    async def get_version(self, version_id: uuid.UUID):
+        self.requested_ids.append(version_id)
+        return self._versions.get(version_id)
+
+
 class _FakeEventStore:
     """Records appended event types (in order) so tests can assert what the
     handler emitted. Returns a persisted-shape envelope so
@@ -331,6 +345,170 @@ def test_request_rework_unknown_provider_raises_not_found(monkeypatch):
             )
         )
     assert task.llm_provider_config_id == original
+
+
+# =====================================================================
+# AC-14 — diagnose baseline style version pre-flight (RequestReworkHandler)
+# =====================================================================
+
+
+def _rework_handler_scaffold(style_versions, *, style_repo=None):
+    """Shared scaffold: WAITING_REVIEW task + completed run + version, wired
+    to a handler with a ``_FakeStyleRepo`` seeded with ``style_versions``.
+    Returns (handler, task, version). ``celery_app.send_task`` is patched by
+    the caller."""
+    from app.domain.style.style import StyleVersion
+
+    style_id = uuid.uuid4()
+    versions: dict[uuid.UUID, StyleVersion] = {}
+    for vid, desc in style_versions.items():
+        v = StyleVersion(id=vid, writing_style_id=style_id, description=desc)
+        versions[vid] = v
+    pinned = next(iter(style_versions))  # first seeded = the task pin
+    task = ArticleTask(
+        topic='ok',
+        status='WAITING_REVIEW',
+        style_version_id=pinned,
+        llm_provider_config_id=uuid.uuid4(),
+    )
+    run = TaskRun(id=uuid.uuid4(), task_id=task.id, run_index=1, status='COMPLETED')
+    version = ArticleVersion(
+        id=uuid.uuid4(), run_id=run.id, task_id=task.id, version_index=1, status='WAITING_REVIEW'
+    )
+    repo = style_repo or _FakeStyleRepo(versions)
+    handler = RequestReworkHandler(
+        _FakeTaskRepo(task),
+        _FakeRunRepo(run),
+        _FakeVersionRepo(version),
+        _FakeEventStore(),
+        style_repo=repo,
+    )
+    return handler, task, version, repo
+
+
+def test_request_rework_diagnose_baseline_override_forwarded_as_args5(monkeypatch):
+    """AC-14 — diagnose_style with an explicit same-style baseline version
+    passes that version id as the trailing Celery arg (args[5]), and the
+    pre-flight ``get_version`` runs BEFORE the rework commits."""
+    v1, v2 = uuid.uuid4(), uuid.uuid4()
+    handler, task, version, repo = _rework_handler_scaffold({v1: 'old', v2: 'new'})
+
+    sent: list = []
+    from app.infrastructure.celery.app import celery_app
+    monkeypatch.setattr(celery_app, "send_task", lambda name, args=None, **k: sent.append((name, args)) or SimpleNamespace(id="celery-fake"))
+
+    asyncio.run(
+        handler.handle(
+            RequestReworkCommand(
+                article_version_id=version.id,
+                requested_reflection_rounds=2,
+                rework_suggestion='tighten',
+                diagnose_style=True,
+                diagnose_style_version_id=v2,
+            )
+        )
+    )
+
+    diag = [s for s in sent if s[0] == "app.worker.tasks.diagnose_style.diagnose_style_run"]
+    assert diag, "diagnose_style fan-out not enqueued"
+    args = diag[0][1]
+    assert len(args) == 6
+    import json as _json
+    assert _json.loads(args[5]) == str(v2)
+    # Pre-flight resolved the override version before the rework committed:
+    # the override id is the one looked up (the helper also loads the pin
+    # first to establish the style, so v1 appears then v2).
+    assert v2 in repo.requested_ids
+
+
+def test_request_rework_diagnose_baseline_omitted_defaults_to_task_pin(monkeypatch):
+    """AC-14 — diagnose_style WITHOUT an explicit baseline omits args[5]'s
+    value as null → worker falls back to the task pin (today's behaviour)."""
+    v1 = uuid.uuid4()
+    handler, task, version, repo = _rework_handler_scaffold({v1: 'only'})
+
+    sent: list = []
+    from app.infrastructure.celery.app import celery_app
+    monkeypatch.setattr(celery_app, "send_task", lambda name, args=None, **k: sent.append((name, args)) or SimpleNamespace(id="celery-fake"))
+
+    asyncio.run(
+        handler.handle(
+            RequestReworkCommand(
+                article_version_id=version.id,
+                requested_reflection_rounds=2,
+                rework_suggestion='tighten',
+                diagnose_style=True,
+                # diagnose_style_version_id intentionally omitted
+            )
+        )
+    )
+
+    diag = [s for s in sent if s[0] == "app.worker.tasks.diagnose_style.diagnose_style_run"]
+    import json as _json
+    # Omitted baseline → handler resolves the task pin itself and forwards
+    # it explicitly as args[5] (the worker re-validates either way). The
+    # trailing-arg "null" default only applies to OLD in-flight 5-arg
+    # Celery messages that predate this column.
+    assert _json.loads(diag[0][1][5]) == str(v1)
+
+
+def test_request_rework_diagnose_baseline_cross_style_raises_422(monkeypatch):
+    """AC-14 — a baseline version belonging to a DIFFERENT style is rejected
+    with ValidationError BEFORE the rework commits; nothing is enqueued."""
+    from app.domain.shared.errors import ValidationError
+    from app.domain.style.style import StyleVersion
+
+    v1 = uuid.uuid4()
+    other_style = uuid.uuid4()
+    foreign = StyleVersion(id=uuid.uuid4(), writing_style_id=other_style, description='foreign style')
+    # Seed only the pin in the style repo; the foreign version lives in a
+    # separate entry so the repo returns it for its own id but its style ≠ task style.
+    handler, task, version, repo = _rework_handler_scaffold({v1: 'pin'})
+    repo._versions[foreign.id] = foreign  # reachable but cross-style
+
+    sent: list = []
+    from app.infrastructure.celery.app import celery_app
+    monkeypatch.setattr(celery_app, "send_task", lambda name, args=None, **k: sent.append((name, args)) or SimpleNamespace(id="celery-fake"))
+
+    with pytest.raises(ValidationError):
+        asyncio.run(
+            handler.handle(
+                RequestReworkCommand(
+                    article_version_id=version.id,
+                    requested_reflection_rounds=2,
+                    rework_suggestion='tighten',
+                    diagnose_style=True,
+                    diagnose_style_version_id=foreign.id,
+                )
+            )
+        )
+    # No rework run, no diagnose fan-out — fail closed.
+    assert sent == []
+
+
+def test_request_rework_diagnose_baseline_missing_raises_not_found(monkeypatch):
+    """AC-14 — a baseline version id that does not exist raises NotFoundError
+    before the rework commits (delete race surfaced cleanly at request time)."""
+    v1 = uuid.uuid4()
+    handler, task, version, repo = _rework_handler_scaffold({v1: 'pin'})
+
+    sent: list = []
+    from app.infrastructure.celery.app import celery_app
+    monkeypatch.setattr(celery_app, "send_task", lambda name, args=None, **k: sent.append((name, args)) or SimpleNamespace(id="celery-fake"))
+
+    with pytest.raises(NotFoundError):
+        asyncio.run(
+            handler.handle(
+                RequestReworkCommand(
+                    article_version_id=version.id,
+                    requested_reflection_rounds=2,
+                    rework_suggestion='tighten',
+                    diagnose_style=True,
+                    diagnose_style_version_id=uuid.uuid4(),  # not seeded
+                )
+            )
+        )
+    assert sent == []
 
 
 def test_submit_review_on_nonexistent_version_raises_not_found():

@@ -167,6 +167,39 @@ def _write_next_paragraph_body(topic: str, written_count: int) -> dict[str, Any]
     }
 
 
+def _diagnose_body(prompt: str, style_name: str) -> dict[str, Any]:
+    """Self-evolving-style diagnosis stand-in.
+
+    The stand-in flips ``root_cause`` by scanning the rework evidence in the
+    prompt: mentions of factual / data issues → NON_STYLE (don't touch the
+    style); otherwise STYLE with a candidate description. Lets the diagnose
+    handler tests cover BOTH paths without a real LLM, mirroring how the
+    reflection stand-in returns a fixed ``CritiqueDraft``.
+    """
+    if any(k in prompt for k in ("事实", "数据", "factual", "编造", "引用错误")):
+        return {
+            "root_cause": "NON_STYLE",
+            "diagnosis_report": (
+                f"根因为事实/数据问题，与「{style_name}」风格描述无关，"
+                "建议核查素材与引用而非改动风格。"
+            ),
+            "proposed_description": None,
+        }
+    return {
+        "root_cause": "STYLE",
+        "diagnosis_report": (
+            f"当前「{style_name}」风格描述缺少对语气/专业度的明确约束，"
+            "导致正文偏随意。"
+        ),
+        "proposed_description": (
+            f"## 优化后的「{style_name}」风格描述\n"
+            "语气：严谨克制，避免口语化表达与情绪化用词；"
+            "句式：长短句交替，论述段落以完整论证收尾；"
+            "用词：专业术语首次出现需释义。"
+        ),
+    }
+
+
 # =====================================================================
 # langchain BaseChatModel stand-in (consumed by the refactored graph)
 # =====================================================================
@@ -211,6 +244,18 @@ class DeterministicChatModel(BaseChatModel):
             # 分段模式: 已写段数从 prompt 里的 <written_paragraphs count="N">
             # 标记解析 (deterministic 无状态,靠回传上下文计数)。
             payload = _write_next_paragraph_body(topic, _written_count(prompt))
+        elif mode == "diagnose":
+            # Scan ONLY the user content for root-cause keywords. The system
+            # prompt (registry default) itself contains "事实" as part of the
+            # NON_STYLE definition — scanning the full prompt would always
+            # flip the verdict to NON_STYLE. topic (≈ style name) feeds the
+            # templated report/candidate text.
+            user_text = "\n".join(
+                str(getattr(m, "content", "") or "")
+                for m in messages
+                if type(m).__name__ == "HumanMessage"
+            )
+            payload = _diagnose_body(user_text, topic)
         else:
             payload = _draft_body(topic)
         # Schemas require retrieval_queries; keep the payload conformant even
@@ -252,6 +297,8 @@ class DeterministicChatModel(BaseChatModel):
             return "rewrite"
         if schema_name == "WriteNextParagraph":
             return "write_next_paragraph"
+        if schema_name == "DiagnoseStyle":
+            return "diagnose"
         return "draft"
 
     @staticmethod

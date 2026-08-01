@@ -10,6 +10,7 @@ const SECTIONS = [
   { key: 'prompts', label: '提示词配置', href: '/settings/prompts', desc: '当前阶段:文风抽取 + 撰稿/评审/改写 角色身份 + 反思自评维度 + Markdown 段落描述。' },
   { key: 'storage', label: '对象存储', href: '/settings/storage', desc: 'MinIO / S3 兼容存储 (Phase 10)。' },
   { key: 'security', label: 'API Key 加解密', href: '/settings/security', desc: 'AES-GCM KEK 轮转 (Phase 8)。' },
+  { key: 'platform-accounts', label: '平台账号', href: '/settings/platform-accounts', desc: '微信公众号 AppID / AppSecret, 加密存储。' },
 ];
 
 export function SettingsView() {

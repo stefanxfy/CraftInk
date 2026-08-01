@@ -27,6 +27,14 @@ const mockHolder = vi.hoisted(() => ({ stages: [] as StageDto[] }));
 vi.mock('../../lib/api/hooks', () => ({
   useRunStages: () => ({ data: mockHolder.stages, isLoading: false }),
   useParagraphs: () => ({ data: [], isLoading: false }),
+  // StageTimeline also calls useTaskDetail (style resolve, AC-14) and the
+  // streaming-paragraphs / diagnose hooks. Return safe defaults so the
+  // tree renders without a real API — these were missing pre-existing
+  // test debt that surfaced once useTaskDetail landed at the top of the
+  // component (every test crashed before reaching its assertion).
+  useStreamingParagraphs: () => ({ data: [], isLoading: false }),
+  useTaskDetail: () => ({ data: undefined }),
+  useDiagnoseStyle: () => ({ mutateAsync: vi.fn(async () => {}), isPending: false }),
 }));
 
 function renderWithProviders(ui: React.ReactNode) {
@@ -63,7 +71,11 @@ function makeStage(partial: Partial<StageDto>): StageDto {
     reflection_round_id: null,
     started_at: null,
     finished_at: partial.finished_at ?? null,
-    elapsed_ms: null,
+    elapsed_ms: partial.elapsed_ms ?? null,
+    prompt_tokens: partial.prompt_tokens ?? null,
+    completion_tokens: partial.completion_tokens ?? null,
+    total_tokens: partial.total_tokens ?? null,
+    cached_tokens: partial.cached_tokens ?? null,
     created_at: null,
   };
 }
@@ -147,5 +159,27 @@ describe('StageTimeline — REVIEWED node', () => {
       <StageTimeline taskId="task-1" runs={[RUN]} />,
     );
     expect(queryByText('已审核')).toBeNull();
+  });
+
+  it('renders 合计 tokens chip on a stage carrying token usage', () => {
+    mockHolder.stages = [
+      makeStage({
+        id: 's-draft',
+        stage_key: 'DRAFT',
+        stage_type: 'DRAFT',
+        status: 'COMPLETED',
+        elapsed_ms: 12300,
+        prompt_tokens: 1234,
+        completion_tokens: 821,
+        total_tokens: 2055,
+        cached_tokens: 617,
+      }),
+    ];
+    const { getByText } = renderWithProviders(
+      <StageTimeline taskId="task-1" runs={[RUN]} />,
+    );
+    // 合计 chip is always rendered when total_tokens > 0 (the Tooltip title
+    // with 输入/输出/缓存/缓存率 only appears on hover, which jsdom skips).
+    expect(getByText(/合计 2,055 tokens/)).toBeTruthy();
   });
 });

@@ -29,6 +29,7 @@ from langchain_core.messages import HumanMessage
 from app.adapters.persistence.knowledge_repository import MaterialRepositoryImpl
 from app.domain.knowledge.material import MaterialChunk
 from app.infrastructure.langgraph.nodes._actor import invoke_structured, reasoning_from, usage_from
+from app.infrastructure.langgraph.nodes._messages_prune import prune_old_article_bodies
 from app.infrastructure.langgraph.nodes._persist import persist_article_version
 from app.infrastructure.langgraph.nodes._react_paragraphs import react_generate_paragraphs
 from app.infrastructure.langgraph.nodes._state import (
@@ -179,6 +180,7 @@ async def generate_draft(state: dict[str, Any], *, ctx: NodeContext) -> dict[str
     run_id: uuid.UUID = state[K_RUN_ID]
     task_id: uuid.UUID = state[K_TASK_ID]
     messages = list(state.get(K_MESSAGES) or [])
+    messages = prune_old_article_bodies(messages)
 
     stage = await start_stage(
         ctx,
@@ -252,7 +254,7 @@ async def generate_draft(state: dict[str, Any], *, ctx: NodeContext) -> dict[str
             "paragraph_count": len(paragraphs),
         },
         article_version_id=version.id,
-        elapsed_ms=(usage or {}).get("elapsed_ms") if usage else None,
+        usage=usage,
     )
 
     partial: dict[str, Any] = {

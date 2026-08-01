@@ -28,6 +28,7 @@ from __future__ import annotations
 import uuid
 from typing import Protocol
 
+from app.domain.style.evolution import StyleEvolutionProposal
 from app.domain.style.style import StyleVersion, WritingStyle
 
 
@@ -168,3 +169,43 @@ class StyleRepository(Protocol):
         """Used by the version-delete guard to refuse deleting a version
         that any task still snapshots.
         """
+
+
+class StyleEvolutionProposalRepository(Protocol):
+    """Persistence port for style-evolution proposals (self-evolving style).
+
+    One row per human-triggered diagnosis; doubles as the style's evolution
+    memory. See ``docs/style-self-evolution-design.md``.
+
+    The repository does NOT own the transaction (the surrounding
+    ``get_session()`` does); mutate methods call ``flush()`` only.
+    """
+
+    async def add(self, proposal: StyleEvolutionProposal) -> None:
+        """Insert a new PENDING proposal (STYLE carries a candidate version id)."""
+
+    async def get(
+        self, proposal_id: uuid.UUID
+    ) -> StyleEvolutionProposal | None: ...
+
+    async def list_for_style(
+        self,
+        style_id: uuid.UUID,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[StyleEvolutionProposal], int]:
+        """PENDING-first then newest. ``status`` filters (e.g. ``"PENDING"`` for
+        the review queue). Returns ``(rows, total)`` for pagination."""
+
+    async def update(self, proposal: StyleEvolutionProposal) -> None:
+        """Persist a decision (status / decision_note / decided_*). Caller
+        MUST have mutated the entity via ``accept`` / ``accept_edited`` /
+        ``reject`` first; this writes the resulting fields."""
+
+    async def recent_for_style(
+        self, style_id: uuid.UUID, limit: int = 10
+    ) -> list[StyleEvolutionProposal]:
+        """Read recent DECIDED proposals for the evolution-memory prompt
+        prefix. PENDING rows carry no verdict yet → excluded. Newest-first."""

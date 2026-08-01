@@ -365,7 +365,10 @@ class SubmitReworkBody(BaseModel):
    `rework_suggestion`（权威源）。
 2. `ArticleVersionRepositoryImpl` 取被返工 version 的 paragraphs；按 `paragraph_ids`
    过滤（None=全部）→ `rejected_paragraphs`。
-3. `StyleRepository.get_current_version(style_id)` 取当前 description + 风格名。
+3. 取诊断**基线** description + 风格名。基线 = 人工在返工时选择的 WritingStyleVersion，
+   缺省回落 `task.style_version_id`（详见 §6.2 末「基线版本选择」与 AC-14）。链式进化的
+   关键：同一任务反复返工+采纳后，下次诊断可指向已被采纳的新版本，而非永远停在创建时
+   pin 的旧版本。
 4. `StyleEvolutionProposalRepository.recent_for_style(style_id)` → 渲染
    `evolution_history_md`（见 §8）。
 5. 解析 provider（仿 `/optimize` route 的 provider 解析）→ `LlmProviderFactory.
@@ -377,10 +380,74 @@ class SubmitReworkBody(BaseModel):
    - `root_cause == "NON_STYLE"`：建 proposal（`proposed_version_id=None`），
      `status=PENDING`（人工可见「这次不是风格问题」）。
    - `root_cause == "PARSE_FAILED"`：见 §5.4 降级策略。
-7. 发 `StyleEvolutionProposalCreatedEvent` → WS 通知前端「进化建议已就绪」。
+7. **WS 通知（已实施 2026-07-30 ✅）**：proposal row 在 step 6 同一事务
+   commit 后，worker 单独开第二段短事务调
+   `publish_task_event(STYLE_DIAGNOSIS_COMPLETED, ...)` 落地 + 推
+   `task:{task_id}` 主题（out-of-transaction 发布，commit-ordering 不变量；
+   详见 [`apps/web/lib/websocket/event_bridge.ts:90-92` scar]）。
+   三种 `root_cause` 共用同一个 `type="STYLE_DIAGNOSIS_COMPLETED"`，
+   `payload.root_cause` 区分；`run_id=None`（诊断不属于任何
+   `ArticleRun`）。Payload 6 字段：`style_id` / `proposal_id` /
+   `root_cause` / `proposed_version_id` / `status="PENDING"` /
+   `triggered_by_version_id`；**不含** `diagnosis_report`（≤2000 字符，
+   由前端按需 REST 拉，避免 Redis/task_events 膨胀）。
+   Publish 失败只 `loguru.warning` + 返回 `event_published=False`，**不**
+   抛 Celery 异常（`diagnose_style_run` invariant 「Never raises out
+   of the task」）。两条 early-return（task not found / pinned style
+   version not found）有意跳过发布——上下文不足，proposal 也没了。
+   域事件 `StyleEvolutionProposalCreatedEvent`（`evolution.py`）作领域
+   语义保留，**不**走 WS——WS 通知通过 task event，避免双发。
 
-**失败处理**：诊断任务异常不回滚返工 run（两者独立 session/事务）。失败记审计日志 +
-WS 通知「诊断失败，可重试」。
+**失败处理**：诊断任务异常不回滚返工 run（两者独立 session/事务）。
+**PARSE_FAILED 与 NON_STYLE 走同一 `STYLE_DIAGNOSIS_COMPLETED` 事件
+（root_cause 字段区分）**，不另发「诊断失败」事件——前端按
+`payload.root_cause` 渲染带/不带 diff 的卡片，避免前端订阅两个 type；
+诊断本身不可重试（PARSE_FAILED 也允许裁决链路收到 proposal 后人工
+驳回）。Celery 任务退避由 task 自身的 `max_retries=0` 决定（LANGGRAPH
+路径已统一约束），不再叠加重试。
+
+#### 基线版本选择（AC-14，2026-07-30）
+
+**问题修复**：任务创建时 pin 住一个 `style_version_id`，之后不动。反复
+返工+采纳导致诊断 base 永远停在 V1，新采纳的 V2/V3 无法串入进化链。
+
+**契约**（跨层统一字段名 `diagnose_style_version_id`）：
+
+| 层 | 字段 | 类型 | 备注 |
+|---|---|---|---|
+| 返工表单（ReviewPanel） | `diagnose_style_version_id` | `string?` | 默认 = `task.style_version_id`（pin） |
+| `SubmitReworkBody` | `diagnose_style_version_id` | `UUID?` | Optional，Omit → 走 pin |
+| `RequestReworkCommand` | `diagnose_style_version_id` | `UUID?` | handler 预检 + 透传 |
+| Celery 位置参数 | `base_version_id_json` | `str="null"` | **追加在尾部**（老 5 参任务兼容） |
+| domain entity + ORM | `diagnose_base_style_version_id` | `UUID?` | 审计快照，无 FK，与 `triggered_by_version_id`（ArticleVersion）区分 |
+
+**校验链**（先 commit 前预检 → worker 防御）：
+
+1. `RequestReworkHandler` 在「任何返工写入 → commit」之前调
+   `resolve_diagnose_base_style_version(style_repo, pinned_version_id=task.style_version_id, requested_version_id=cmd.diagnose_style_version_id)`：
+   * 加载 pin 派生 task style → 无 pin `pin_not_found` → raise 404。
+   * 显式 override 不为空且 ≠ pin → 加载之，无则 `not_found` → 404，
+     `writing_style_id` ≠ task style → `cross_style` → 422 ValidationError。
+   * 通过 → 解析到的 `version.id` 透传给 worker（args[5]）。
+2. `diagnose_style_run` worker 同样调解析器做防御（删除竞态 / 手工构造消息）：
+   失败 early-return `FAILED`（不抛，不调 LLM，不写 proposal）—— 跟现有
+   `pin_not_found` 早返回语义一致。
+
+**前端 picker（`StyleVersionPicker`）**：
+- 列出 `useStyleVersions(styleId)` 返回的全部版本。
+- 默认 = `task.style_version_id`（task pin，绝不自动改写）。
+- pin 不在列表（已删除）时回退：先 `useStyleDetail().current_version_id`、
+  再 `versions[0]`，**不**用「current 一定对」或「newest 一定对」猜。
+- 当前版本（与 `current_version_id` 相等的）加「（当前）」badge。
+- payload 只传 UUID，**绝不**传 `description`（最大 2000 字符保护 Redis/event 表）。
+
+**审计列**：`StyleEvolutionProposal.diagnose_base_style_version_id` 记录
+worker 实际采用的版本，溯源 — 不重叠 `triggered_by_version_id`（那一直是
+ArticleVersion id，旧字段语义不变）。
+
+**已知缺失**：StageTimeline 的独立「立刻诊断」按钮（POST `/diagnose-style`）
+本次未接 picker，仍 fire-and-forget 默认 pin。彻底覆盖留 follow-up（共享
+picker + 独立 Modal 校验）。
 
 ### 6.3 新增 API（挂 `/v1/styles/{style_id}/evolution`）
 > 文件：`app/adapters/http/routes/styles.py`（或新建 `evolution.py` 子路由）。
@@ -439,8 +506,8 @@ WS 通知「诊断失败，可重试」。
 
 > 改动后跑 `tsc --noEmit`（[[frontend-tsc-not-lint]]）；`replace_all` 后回扫目标行。
 
-1. **返工时勾选 + 段落多选**：`apps/web/components/review/ReworkModal.tsx`（或
-   `ReviewPanel.tsx` 提交返工处）加：
+1. **返工时勾选 + 段落多选**：`apps/web/components/review/ReviewPanel.tsx`
+   提交返工处加：
    - checkbox「诊断并进化写作风格」；
    - 勾选后展开**段落多选 UI**（复用现有段落渲染 + checkbox，每段一个，锚点
      `paragraph_id`）+「全选」按钮（= 传 `null`/全部 id）；
@@ -449,12 +516,45 @@ WS 通知「诊断失败，可重试」。
    - PENDING 提案卡片：根因 Tag（风格/非风格/解析失败）、诊断报告、**候选 vs 当前
      description 的 diff**（复用 `StyleVersionDiffModal` 行级 diff 逻辑）、裁决三按钮
      + 驳回理由输入框。
-   - 提案就绪的 WS 通知（复用现有 WS hook）。
+   - 提案就绪的 WS 通知（复用现有 WS hook；由 backend 在 `STYLE_DIAGNOSIS_COMPLETED` 发布后，桥接 `event_bridge.ts:170-178` 失效两把 key：`['styles', styleId, 'evolution', 'proposals']` + `['styles', styleId, 'versions']`。STYLE 根因必须同时刷两把，否则 diff 右列空白）。
+   - 已知局限：WS 目前只有 `task:{task_id}` 主题，**风格详情页不实时刷新**——必须路由回任务详情页才看到新卡片（详见 §9.5）。
 3. **进化履历**：`apps/web/components/style/StyleVersionList.tsx` 旁（或独立 tab）展示
    历史提案（采纳/驳回 + 理由），体现「越用越准」+ 透明度（人工能复盘 AI 学到什么）。
 4. **API hooks**：`apps/web/lib/api/hooks.ts` 加 `useStyleEvolutionProposals` /
    `useAcceptProposal` / `useAcceptEditedProposal` / `useRejectProposal`（注释带端点映射，
    仿现有 style hooks）。
+
+### 9.5 已知局限（已记录 2026-07-30）
+
+WS 主题目前只有 `task:{task_id}` 粒度（详见
+`apps/web/lib/websocket/event_bridge.ts:48-52` 的订阅请求与
+`apps/api/app/adapters/events/event_store.py` 的 pub 渠道）。
+由此造成两个风格详情页无法实时刷新的场景：
+
+1. **诊断完成后刷新风格详情页**：`diagnose_style` worker 落 PENDING
+   proposal + 发 `STYLE_DIAGNOSIS_COMPLETED`——订阅方是任务详情页
+   （`useTaskEvents(taskId)` mounted by `TaskLiveRunPanel`），任务详情页
+   右栏 `StyleEvolutionProposals` 即时出现；风格详情页无任何订阅者，
+   **必须用户主动重新导航或刷新页面**才能看到新履历。
+2. **裁决（accept/reject）后刷新风格详情页**：裁决端点当前不发
+   task event（`accept_proposal`、`accept_edited_proposal`、
+   `reject_proposal` 三端点直接 PATCH DB），因此 Task 详情页右栏的
+   卡片状态旧值依旧；REST 路由的 `useAcceptProposal` 等 mutation 内部
+   自己 invalidate `['styles', id, 'evolution', 'proposals']`，所以
+   风格详情页的 `StyleEvolutionHistory` **会**在 mutation 完成后刷新
+   （但用户停留在任务详情页右栏时不会）。
+
+**现状（缓解）**：
+- 任务详情页右栏是 §6.2 step 7 的用户体验主入口，本期已完整。
+- 风格详情页用户流本身更偏历史回看，「主动刷新」可接受。
+
+**彻底覆盖（follow-up，不在本次 PR）**：
+- 新增 `style:{style_id}` WS 主题，`useTaskEvents` 改造成多路订阅；
+  或
+- 给风格详情页接入 task hook 后按 `style_id` 解出活动 task 列表订阅
+  兜底（重连接到全量刷一次）；
+- 或在裁决端点 inline 一个 `STYLE_PROPOSAL_DECISION_*` task event。
+- 触发裁决 → 主动 push 风格详情页刷新。
 
 ---
 
@@ -488,7 +588,19 @@ WS 通知「诊断失败，可重试」。
 5. **驳回即删候选**：被驳的 dormant 候选删除，proposal 记录 + 驳回理由保留入记忆。
 6. **不破坏现有写路径**：进化落版本走 `CreateVersionHandler`（唯一 version writer），
    不另开写路径；切换走 `set_current_version` 原子 guarded UPDATE。
-
+7. **DB schema migration 收敛（2026-07-30 教训）**：ORM model 一旦声明新列（AC-14
+   `diagnose_base_style_version_id`），**所有访问该 model 的 SELECT 都会强制拉取该列**，
+   若 DB schema 未跑对应 alembic revision（`0016_diag_base_style_version`），
+   应用会在写路径之前就以 `asyncpg.UndefinedColumnError` 500 崩溃——这是**直接
+   面向用户的生产事故**。Mitigation：
+   - **CI** 必须在 `alembic check`（或 `alembic upgrade head --sql` 干跑
+     检 schema diff）阶段 fail；不允许 model/revision 之间出现 drift。
+   - **发布顺序**：`alembic upgrade head` 必须在 app 进程启动**之前**完成
+     （init container / release job / pre-deploy hook 任选其一）；
+     同 pod 双副本滚动时也必须等所有 DB 迁移落地再启动新实例。
+   - **历史教训**（2026-07-30）：本地 dev DB 跑 alembic 0016 之后用户面
+     端立刻复 200；ORM 不缓存 schema 所以不需要重启进程，但**每个新
+     DB 节点都只查一次**——下一个 prod 部署没跑会立刻 500。
 ---
 
 ## 12. 验收标准（对照本文档）
@@ -514,9 +626,35 @@ WS 通知「诊断失败，可重试」。
   单测断言诊断任务调用 `CreateVersionHandler` 时 `set_as_current=False`）。
 - [ ] **AC-11（契约）**：OpenAPI 含 5 个 evolution 端点；前端 `tsc --noEmit` 通过；
   pytest 全绿。
-
----
-
+- [ ] **AC-12（实时通知·2026-07-30 ✅）**：诊断完成后，停留于对应文章任务的详情页
+  **无需手动刷新页面**，「进化建议（待裁决）」卡片自动浮现。STYLE 根因时卡片含
+  候选 vs 当前 description 的 diff 行；NON_STYLE / PARSE_FAILED 渲染无 diff 无
+  采纳按钮的提示态。验证路径：积分测 3 例断言 task_events 落 1 行
+  `STYLE_DIAGNOSIS_COMPLETED` + payload 6 字段；前端单测 4 例断言
+  `event_bridge.ts:170-178` 同时 invalidate
+  `['styles', styleId, 'evolution', 'proposals']` 与（STYLE 根因时）
+  `['styles', styleId, 'versions']`。
+- [ ] **AC-14（诊断基线版本·2026-07-30 ✅）**：
+  1. 返工表单（ReviewPanel）勾选「诊断并进化写作风格」后呈现
+     `StyleVersionPicker`，列出该风格全部 `WritingStyleVersion`。
+  2. 默认选中 `task.style_version_id`（task pin）；pickee 存在时绝不自动改写；
+     pin 被删后从 `current_version_id` 回退，再退化到 `versions[0]`（newest）。
+  3. 选中版本以 `diagnose_style_version_id` UUID 字符串透传 HTTP →
+     `RequestReworkCommand` → Celery 尾部 `base_version_id_json` → worker
+     实际基线。**任何 payload 不含 `description` 文本**。
+  4. 后端 `RequestReworkHandler` 预检先于返工 commit：缺版本 404、跨风格 422、
+     失败路径 零写入 / 零 dispatch。
+  5. `diagnose_style_run` worker 防御性再校验，跨风格/删除竞态不抛（不调 LLM、
+     不写 STYLE proposal），与现有 `pin_not_found` 早返回语义一致。
+  6. 旧 5 参 Celery 任务仍以 task pin 作为基线（向后兼容，args[5] 默认 "null"）。
+  7. `StyleEvolutionProposal.diagnose_base_style_version_id` 记录 worker 实际采用
+     的版本；`triggered_by_version_id` 仍为 ArticleVersion id（语义不变）。
+  8. 验证：后端 `test_application_commands.py` 4 例（override 透传 / 缺省回落
+     task pin / 跨风格 422 / 缺版本 404）+ `test_diagnose_style_task.py`
+     3 例（override 用 V2 description / 跨风格不抛 / 旧 5 参兼容）+
+     `test_rework_diagnose_fanout.py` 锁定 args[5] 长度与内容；前端
+     `style-version-picker` 3 例（默认/选中/删除回退）+ `diagnose-baseline-version`
+     1 例（ReviewPanel mutation body 透传）。
 ## 附录 A：与现有命令的复用关系
 
 ```
@@ -555,6 +693,6 @@ diagnose_style_task
 - `app/application/commands/request_rework.py`（command + fan-out）
 - `app/adapters/http/dto/styles.py`（裁决 body DTO）
 - `specs/001-craftink-mvp/contracts/openapi.md`（+5 端点）
-- `apps/web/components/review/ReworkModal.tsx`、`features/styles/StyleDetailView.tsx`、
+- `apps/web/components/review/ReviewPanel.tsx`、`features/styles/StyleDetailView.tsx`、
   `components/style/StyleVersionList.tsx`、`lib/api/hooks.ts`
 - `CHANGELOG.md`

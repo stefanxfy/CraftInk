@@ -197,3 +197,53 @@ class OptimizeStyleResponseDto(BaseModel):
 
 class OptimizeStyleResponseEnvelopeDto(BaseModel):
     data: OptimizeStyleResponseDto
+
+
+# =====================================================================
+# Style evolution proposals (self-evolving style — P4)
+# =====================================================================
+
+
+class EvolutionProposalDto(BaseModel):
+    """One diagnosis + its human verdict. ``proposed_version_id`` is the
+    dormant ``source='AI'`` candidate (STYLE only); after REJECT the candidate
+    row is deleted so this id dangles (no FK — reads tolerate ``None``)."""
+
+    id: uuid.UUID
+    style_id: uuid.UUID
+    triggered_by_task_id: uuid.UUID
+    triggered_by_review_id: uuid.UUID
+    triggered_by_version_id: uuid.UUID
+    triggered_paragraph_ids: list[str]
+    root_cause: str
+    diagnosis_report: str
+    proposed_version_id: Optional[uuid.UUID]
+    status: str
+    decision_note: Optional[str]
+    decided_by: Optional[uuid.UUID]
+    decided_at: Optional[datetime]
+    created_at: datetime
+
+
+class EvolutionProposalListResponseDto(BaseModel):
+    data: list[EvolutionProposalDto]
+    meta: dict = Field(default_factory=dict)
+
+
+class EvolutionProposalResponseDto(BaseModel):
+    data: EvolutionProposalDto
+
+
+class AcceptEditedProposalBody(BaseModel):
+    """``accept-edited``: the human edited the candidate description. A fresh
+    version is built from this text and set current."""
+
+    description: str = Field(min_length=1, max_length=10_000)
+    decision_note: Optional[str] = Field(default=None, max_length=2_000)
+
+
+class RejectProposalBody(BaseModel):
+    """``reject``: the reason is REQUIRED — it feeds the evolution memory so
+    the same direction isn't re-suggested by future diagnoses."""
+
+    reason: str = Field(min_length=1, max_length=2_000)

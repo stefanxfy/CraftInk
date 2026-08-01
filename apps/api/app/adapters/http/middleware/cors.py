@@ -15,6 +15,30 @@ The 500-path CORS headers are therefore attached directly in the
 unhandled-exception handler in ``app/main.py``. Keep both in sync with
 ``settings.cors_origins``.
 
+PUBLISH-IMAGE CARVE-OUT (2026-08-01) — image endpoints under
+``/v1/tasks/.../publish/images/<name>`` always emit
+``Access-Control-Allow-Origin`` + ``Vary: Origin``, regardless of whether the
+request carries an ``Origin`` header. Standard CORS only adds these headers
+when the browser declares an origin; a plain ``<img src>`` tag doesn't send
+Origin, so the server omits ACAO. That's correct for normal image loads
+(plain ``<img>`` doesn't trigger a CORS check). But a few rare paths can
+cause unexpected CORS checks:
+
+  - Service workers / browser extensions intercepting the image load and
+    re-issuing it with ``credentials: 'include'`` + Origin.
+  - A previously cached response (without ACAO) being reused for a
+    subsequent request that *does* declare Origin, leaving the browser
+    expecting ACAO and finding none.
+
+We can't tell at the middleware layer whether a CORS check is going to
+happen, so we always emit ACAO for these public static assets. We use ``*``
+(no credentials — images are public, cookies aren't meaningful for a static
+PNG) and emit ``Vary: Origin`` so caches correctly separate responses by
+origin. Without this carve-out the publish preview reliably loaded the image
+(``HTTP 200``) but the browser logged
+``net::ERR_BLOCKED_BY_RESPONSE.NotSameOrigin`` / CORS errors depending on
+the path taken.
+
 Usage::
 
     app.add_middleware(AsgiCorsMiddleware, allow_origins=settings.cors_origins_list)
@@ -28,6 +52,17 @@ __all__ = ["AsgiCorsMiddleware"]
 
 _DEFAULT_METHODS = ("DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT")
 _DEFAULT_HEADERS = ("content-type", "authorization", "x-request-id")
+
+
+def _is_publish_image_endpoint(path: str) -> bool:
+    """Match ``/v1/tasks/{task_id}/article-versions/{version_id}/publish/images/{name}``.
+
+    Mirrors ``security_headers._is_publish_image_endpoint``. Kept as a
+    separate copy because cross-middleware imports would create an awkward
+    dependency direction (security_headers → http → middleware → cors);
+    duplicating a 2-line substring check is cheaper than the indirection.
+    """
+    return "/publish/images/" in path
 
 
 class AsgiCorsMiddleware:
@@ -85,9 +120,17 @@ class AsgiCorsMiddleware:
 
         # Non-preflight with no allowed origin: pass through untouched (no
         # CORS headers added — the browser will block it, which is correct).
+        # EXCEPTION: publish-preview image endpoints always emit ACAO=* so
+        # any unexpected CORS check (service worker / extension / cache
+        # reuse) passes. See module docstring.
         if allowed_origin is None:
-            await self.app(scope, receive, send)
-            return
+            if not _is_publish_image_endpoint(scope.get("path", "")):
+                await self.app(scope, receive, send)
+                return
+            # Image endpoint, no resolved origin: use "*" (no credentials —
+            # images are public assets; "*" + credentials is rejected by
+            # browsers). Vary: Origin so caches still key on Origin.
+            allowed_origin = "*"
 
         # Allowed origin: wrap send so every response.start carries CORS
         # headers — this is the fix for the 500-loses-CORS-header bug.
@@ -115,9 +158,14 @@ class AsgiCorsMiddleware:
     def _cors_headers(
         self, origin: str, *, preflight: bool, request_headers: str | None = None
     ) -> list[tuple[bytes, bytes]]:
+        # When origin is "*" we MUST NOT advertise credentials — browsers
+        # reject ``ACAO: *`` + ``ACAC: true`` and the response becomes
+        # useless. This only happens for the publish-image carve-out (see
+        # module docstring), where credentials aren't meaningful anyway.
+        credentials = self.allow_credentials and origin != "*"
         headers: list[tuple[bytes, bytes]] = [
             (b"access-control-allow-origin", origin.encode("latin-1")),
-            (b"access-control-allow-credentials", b"true" if self.allow_credentials else b"false"),
+            (b"access-control-allow-credentials", b"true" if credentials else b"false"),
             (b"vary", b"Origin"),
         ]
         if preflight:

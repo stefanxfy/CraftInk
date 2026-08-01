@@ -92,6 +92,49 @@ def _fake_draft_chat_model(
 
 
 # ------------------------------------------------------------------
+# usage_from — prompt-cache extraction (drives the stage UI's 缓存率)
+# ------------------------------------------------------------------
+
+
+def test_usage_from_extracts_cache_read_from_input_token_details() -> None:
+    """langchain maps openai ``prompt_tokens_details.cached_tokens`` onto
+    ``input_token_details.cache_read``; usage_from must surface it so the
+    stage timeline can render 缓存率 = cached / prompt."""
+    from app.infrastructure.langgraph.nodes._actor import usage_from
+
+    ai = AIMessage(
+        content="",
+        usage_metadata={
+            "input_tokens": 1000,
+            "output_tokens": 200,
+            "total_tokens": 1200,
+            "input_token_details": {"cache_read": 600},
+        },
+    )
+    usage = usage_from(ai)
+    assert usage is not None
+    assert usage["prompt_tokens"] == 1000
+    assert usage["completion_tokens"] == 200
+    assert usage["total_tokens"] == 1200
+    assert usage["cached_tokens"] == 600
+
+
+def test_usage_defaults_cached_to_zero_without_token_details() -> None:
+    """Providers that don't report prompt caching (no input_token_details)
+    yield cached_tokens=0 — the UI then shows 缓存率 '—'. Never None /
+    never raises."""
+    from app.infrastructure.langgraph.nodes._actor import usage_from
+
+    ai = AIMessage(
+        content="",
+        usage_metadata={"input_tokens": 50, "output_tokens": 10, "total_tokens": 60},
+    )
+    usage = usage_from(ai)
+    assert usage is not None
+    assert usage["cached_tokens"] == 0
+
+
+# ------------------------------------------------------------------
 # Happy path
 # ------------------------------------------------------------------
 

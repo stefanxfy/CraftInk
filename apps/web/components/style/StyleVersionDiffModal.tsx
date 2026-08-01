@@ -35,9 +35,9 @@ interface Props {
   baseVersionId: string | null;
 }
 
-type LineState = 'shared' | 'added' | 'removed' | 'empty';
+export type LineState = 'shared' | 'added' | 'removed' | 'empty';
 
-interface LineRow {
+export interface LineRow {
   text: string;
   state: LineState;
 }
@@ -57,7 +57,7 @@ function labelFor(v: WritingStyleVersion): string {
 /** 逐行 diff:把两段文本按行拆开,用 Set membership 判断每行是否在对方出现。
  *  和 ArticleDiffView 同款朴素算法——足够可读,且不引入第三方 diff 库
  *  (项目刻意保持零 diff 依赖,见 ArticleDiffView 的设计注释)。 */
-function diffLines(base: string, other: string): { a: LineRow[]; b: LineRow[] } {
+export function diffLines(base: string, other: string): { a: LineRow[]; b: LineRow[] } {
   const linesA = base.split('\n');
   const linesB = other.split('\n');
   const setA = new Set(linesA);
@@ -82,14 +82,14 @@ function diffLines(base: string, other: string): { a: LineRow[]; b: LineRow[] } 
   return { a, b };
 }
 
-const STATE_STYLE: Record<LineState, React.CSSProperties> = {
+export const STATE_STYLE: Record<LineState, React.CSSProperties> = {
   added: { background: 'rgba(91,138,114,0.10)', color: '#3D5F4E', fontWeight: 600 },
   removed: { background: 'rgba(181,55,44,0.08)', color: '#B5372C', fontWeight: 400 },
   shared: { background: 'transparent', color: '#8A8275', fontWeight: 400 },
   empty: { background: 'transparent', color: '#C4BCA9', fontWeight: 400 },
 };
 
-function DiffColumn({ title, rows }: { title: string; rows: LineRow[] }) {
+export function DiffColumn({ title, rows }: { title: string; rows: LineRow[] }) {
   return (
     <div>
       <Text type="secondary" style={{ fontSize: 12, marginBottom: 4, display: 'block' }}>

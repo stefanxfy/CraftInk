@@ -192,6 +192,44 @@ READY 返回 422 并附 `details.not_ready`。响应：
 }
 ```
 
+### GET /v1/styles/{id}/evolution/proposals
+
+列出某 style 的「进化提案」(self-evolving style)。PENDING 优先,然后最新。
+`?status=` 可选过滤(PENDING/ACCEPTED/ACCEPTED_EDITED/REJECTED)。响应含 `meta.total`。
+
+### GET /v1/styles/{id}/evolution/proposals/{proposal_id}
+
+提案详情:根因(STYLE/NON_STYLE/PARSE_FAILED)+诊断报告+候选 version id+裁决状态。
+`proposed_version_id` 在 REJECT 后指向已删除的候选(无 FK,前端容忍读取为空)。
+
+### POST /v1/styles/{id}/evolution/proposals/{proposal_id}/accept
+
+人工认可:把 dormant 候选 version 切为当前生效(进化生效,影响未来所有用此风格的文章)。
+仅 root_cause=STYLE 的提案可 accept,否则 422。响应提案(ACCEPTED)。
+
+### POST /v1/styles/{id}/evolution/proposals/{proposal_id}/accept-edited
+
+人工认可诊断但编辑了描述:用编辑后的 description 建新 version(source='AI')设为当前。
+原 dormant 候选保留在版本历史。请求:
+
+```json
+{
+  "description": "编辑后的完整风格描述",
+  "decision_note": "语气调整后采纳"
+}
+```
+
+### POST /v1/styles/{id}/evolution/proposals/{proposal_id}/reject
+
+人工驳回:删除 dormant 候选(若存在);proposal 记录 + reason 保留为进化记忆
+(未来诊断不再重复此方向)。reason 必填。请求:
+
+```json
+{
+  "reason": "误判,本次是事实问题非风格问题"
+}
+```
+
 ## 知识库
 
 ### POST /v1/materials/markdown
@@ -254,6 +292,82 @@ READY 返回 422 并附 `details.not_ready`。响应：
   "rework_suggestion": "请补充第三章的事实引用",
   "requested_reflection_rounds": 3
 }
+```
+
+### POST /v1/article-versions/{id}/rework
+
+申请返工：基于当前版本起一个新 `run_index + 1` 运行。返回 `202 Accepted`
+（运行是异步的）。US5 self-evolving：当 `diagnose_style = true` 时,
+backend 在 rework run 启动后 fan-out 一个异步诊断任务(`diagnose_style_run`),
+不阻塞返工本身。
+
+请求：
+
+```json
+{
+  "requested_reflection_rounds": 3,
+  "rework_suggestion": "请加强事实标注",
+  "llm_provider_config_id": null,
+  "paragraph_mode": null,
+  "diagnose_style": true,
+  "diagnose_paragraph_ids": ["p1", "p2"],
+  "diagnose_provider_id": "uuid",
+  "diagnose_enable_thinking": false
+}
+```
+
+字段：
+
+- `llm_provider_config_id` (Optional uuid)：本次返工 run 使用的 LLM 服务商。
+  写到 task，后续 run 继承。404 if not found, 422 if inactive.
+- `paragraph_mode` (Optional bool)：本次返工切分段生成。None=沿用 task 当前值。
+- `diagnose_style` (bool, default false)：是否 fan-out 异步风格诊断。
+- `diagnose_paragraph_ids` (Optional list[str])：诊断证据段落锚点。None/空=传全文。
+- `diagnose_provider_id` (Optional uuid)：诊断任务使用的 LLM 服务商（独立于
+  返工 run 的 `llm_provider_config_id`，可指向不同模型）。404 / 422 校验与
+  `llm_provider_config_id` 一致。None = 使用 task 钉死的 provider。
+- `diagnose_enable_thinking` (Optional bool)：诊断任务 per-call 思考模式覆盖。
+  tri-state：None=沿用 provider 构造时的默认；true/false=bind(extra_body={"thinking": ...})。
+  校验规则：true → 走 preset mapper（如 GLM `{"type":"enabled"}`, MiniMax
+  `{"type":"adaptive"}`）；false → 通用 `{"type":"disabled"}`。
+  仅当 `diagnose_provider_id` 设置时生效，否则被 worker 忽略。
+
+响应：
+
+```json
+{ "data": { "new_run_id": "uuid" } }
+```
+
+### POST /v1/article-versions/{id}/diagnose-style
+
+独立触发风格诊断（不返工，不创建 run，不修改 task 状态）。完成后结果在
+写作风格详情页的「进化建议」区显示 PENDING 提案。返回 `202 Accepted`。
+
+请求：
+
+```json
+{
+  "paragraph_ids": ["p1", "p2"],
+  "provider_id": "uuid",
+  "enable_thinking": false,
+  "style_version_id": "uuid"
+}
+```
+
+字段：
+
+- `paragraph_ids` (Optional list[str])：诊断证据段落锚点。None/空=传全文。
+- `provider_id` (Optional uuid)：诊断任务使用的 LLM 服务商。404 / 422 校验
+  与 `/rework` `diagnose_provider_id` 一致。None = 使用 task 钉死的 provider。
+- `enable_thinking` (Optional bool)：per-call 思考模式覆盖。tri-state 同上。
+- `style_version_id` (Optional uuid)：诊断基线 WritingStyleVersion（其 description
+  作为诊断基线）。None = 使用 task 钉死的版本。显式 uuid 在 fan-out 前校验同风格
+  （404 不存在 / 422 跨风格），与 `/rework` `diagnose_style_version_id` 一致。
+
+响应：
+
+```json
+{ "data": { "status": "diagnosing", "version_id": "uuid" } }
 ```
 
 ### POST /v1/article-versions/{id}/transfer

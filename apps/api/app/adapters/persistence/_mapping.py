@@ -7,6 +7,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
+from app.domain.style.evolution import StyleEvolutionProposal
 from app.domain.style.style import StyleVersion
 from app.domain.task.article_task import ArticleTask
 from app.domain.task.reflection import ReflectionRound
@@ -115,6 +116,33 @@ def review_from_orm(row) -> Review:
     )
 
 
+def evolution_proposal_from_orm(row) -> StyleEvolutionProposal:
+    """Map a ``StyleEvolutionProposalORM`` row to the domain entity.
+
+    ``triggered_paragraph_ids`` is stored as a JSON list; the domain carries
+    it as an immutable tuple. Nullable columns coerce to the domain defaults
+    so the entity's ``__post_init__`` invariants always see well-typed values.
+    """
+    return StyleEvolutionProposal(
+        id=row.id,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+        style_id=row.style_id,
+        triggered_by_task_id=row.triggered_by_task_id,
+        triggered_by_review_id=row.triggered_by_review_id,
+        triggered_by_version_id=row.triggered_by_version_id,
+        triggered_paragraph_ids=tuple(row.triggered_paragraph_ids or []),
+        root_cause=row.root_cause,
+        diagnosis_report=row.diagnosis_report or "",
+        proposed_version_id=row.proposed_version_id,
+        diagnose_base_style_version_id=row.diagnose_base_style_version_id,
+        status=row.status,
+        decision_note=row.decision_note,
+        decided_by=row.decided_by,
+        decided_at=row.decided_at,
+    )
+
+
 def reflection_from_orm(row) -> ReflectionRound:
     """Map a ``ReflectionRoundORM`` row to the domain entity.
 
@@ -163,4 +191,8 @@ def stage_from_orm(row) -> TaskRunStage:
         started_at=row.started_at,
         finished_at=row.finished_at,
         elapsed_ms=row.elapsed_ms,
+        prompt_tokens=row.prompt_tokens,
+        completion_tokens=row.completion_tokens,
+        total_tokens=row.total_tokens,
+        cached_tokens=row.cached_tokens,
     )

@@ -7,17 +7,26 @@ import { useEffect, useState } from 'react';
 import { ArticleDiffView } from '../../components/article/ArticleDiffView';
 import { ArticleReader } from '../../components/article/ArticleReader';
 import { DownloadMarkdownButton } from '../../components/article/DownloadMarkdownButton';
+import { EditArticleBodyButton } from '../../components/article/EditArticleBodyButton';
 import { TableOfContents } from '../../components/article/TableOfContents';
 import type { ThemeValue } from '../../components/article/ThemeSwitcher';
 import { loadStoredTheme, ThemeSwitcher } from '../../components/article/ThemeSwitcher';
 import { CollapsibleCard } from '../../components/common/CollapsibleCard';
 import { ReviewPanel } from '../../components/review/ReviewPanel';
+import { PublishPanel } from '../../components/publish/PublishPanel';
 import { CancelTaskButton } from '../../components/task/CancelTaskButton';
 import { RerunButton } from '../../components/task/RerunButton';
 import { StageTimeline } from '../../components/task/StageTimeline';
 import { StatusBadge } from '../../components/task/StatusBadge';
 import { TaskInfoCard } from '../../components/task/TaskInfoCard';
-import { useTaskDetail, useTaskRuns, useTaskVersions } from '../../lib/api/hooks';
+import { StyleEvolutionProposals } from '../../components/style/StyleEvolutionProposals';
+import {
+  useParagraphs,
+  useStyleDetail,
+  useTaskDetail,
+  useTaskRuns,
+  useTaskVersions,
+} from '../../lib/api/hooks';
 import { useTaskEvents } from '../../lib/websocket/event_bridge';
 import { useUiStore } from '../../stores';
 import type { TaskStatus } from '../../types';
@@ -50,11 +59,22 @@ export function TaskDetailView({ taskId }: Props) {
   const detail = useTaskDetail(taskId);
   const runs = useTaskRuns(taskId);
   const versions = useTaskVersions(taskId);
+  // Self-evolving style — the right column shows pending evolution
+  // proposals for the task's style, sourced from style detail (current
+  // description = diff baseline). The proposal panel itself hides on
+  // empty (0 PENDING), so a no-style task degrades to a no-op render.
+  const styleId = detail.data?.style_id ?? null;
+  const styleDetail = useStyleDetail(styleId ?? '');
   // Page-level WS subscription (moved here from TaskLiveRunPanel): keeps one
   // socket open per task so STAGE_* events invalidate the stages query and the
   // single StageTimeline stays live. No onEvent — we no longer render an event
   // feed; all progress surfaces through the stage timeline below.
   useTaskEvents(taskId);
+  // 当前 latest_version 的 paragraphs(供「最新正文」卡片的「编辑」按钮预填
+  // textarea)。RQ 按 key 去重——ArticleReader 内部已经订阅过同一 key,这里
+  // 不会多打请求,只是让 EditArticleBodyButton 拿到同一份缓存。
+  const latestVersionId = detail.data?.latest_version?.id ?? null;
+  const paragraphs = useParagraphs(latestVersionId ?? '').data;
 
   // Cherry 主题状态。SSR/CSR 首屏都给 `'default'`（保证 hydration 一致），
   // 客户端 mount 后从 localStorage 拉一次；持久化写入由 ThemeSwitcher 自己负责。
@@ -170,6 +190,11 @@ export function TaskDetailView({ taskId }: Props) {
             extra={
               task.latest_version ? (
                 <Space size={8}>
+                  <EditArticleBodyButton
+                    versionId={task.latest_version.id}
+                    taskStatus={task.status}
+                    paragraphs={paragraphs}
+                  />
                   <DownloadMarkdownButton
                     versionId={task.latest_version.id}
                     topic={task.topic}
@@ -224,7 +249,23 @@ export function TaskDetailView({ taskId }: Props) {
               taskStatus={task.status}
               maxReflectionRounds={task.max_reflection_rounds}
               llmProviderConfigId={task.llm_provider_config_id}
+              styleId={styleId ?? undefined}
+              pinnedStyleVersionId={task.style_version_id ?? undefined}
             />
+          ) : null}
+          {task.latest_version ? (
+            <PublishPanel taskId={task.id} versionId={task.latest_version.id} taskStatus={task.status} />
+          ) : null}
+          {/* Self-evolving style — only render for tasks tied to a style.
+              The component returns null when there are 0 PENDING proposals,
+              so this collapses to nothing on the common path. */}
+          {styleId ? (
+            <div style={{ marginTop: 16 }}>
+              <StyleEvolutionProposals
+                styleId={styleId}
+                currentDescription={styleDetail.data?.current_version?.description}
+              />
+            </div>
           ) : null}
         </Col>
       </Row>

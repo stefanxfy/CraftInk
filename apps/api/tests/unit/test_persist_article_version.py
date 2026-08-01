@@ -285,3 +285,65 @@ async def test_persist_article_version_dedupes_duplicate_paragraph_ids(db_setup)
         assert paras[1].content_md == "重复 p1。"
         # Ordinals still sequential (dedupe doesn't disturb ordering).
         assert [p.ordinal for p in paras] == [1, 2, 3]
+
+
+async def test_persist_collapses_intra_paragraph_blank_lines(db_setup):
+    """Regression (编辑膨胀 bug): 单段 content_md 内的 ``\\n\\n`` 会让编辑入口
+    ``paragraphsToMarkdown(join \\n\\n) → _split_markdown_paragraphs(split \\n\\n)``
+    往返时被误切成多段,段落数膨胀。persist 落库前必须把段内连续空行压成
+    单换行,守住「段落 = 不含 ``\\n\\n`` 的块」契约。
+
+    场景:LLM 输出 2 段,其中第 2 段内部含一个空行(loose list / 引用块 / 模型
+    直接分段都常见)。落库后必须仍是 2 段,且第 2 段内部只剩单换行。
+    """
+    from app.infrastructure.db.session import transaction
+    from app.infrastructure.langgraph.nodes._persist import persist_article_version
+
+    async with transaction() as session:
+        _task_id, run_id = await _seed_task_and_run(session)
+
+    paragraphs_in = [
+        {"paragraph_id": "p1", "ordinal": 1, "content_md": "第一段,无空行。"},
+        {
+            "paragraph_id": "p2",
+            "ordinal": 2,
+            "content_md": "第二段第一行。\n\n第二段第二行(段内空行)。",
+        },
+    ]
+    version = await persist_article_version(
+        run_id=run_id,
+        title="段内空行压平测试",
+        paragraphs=paragraphs_in,
+    )
+
+    async with transaction() as fresh_session:
+        paras = await ParagraphRepositoryImpl(fresh_session).list_for_version(version.id)
+        # 段落数不变(仍 2 段):证明段内空行没被落库逻辑当段落分隔符误拆。
+        assert len(paras) == 2, (
+            f"段内 \\n\\n 应被压平,段落数应仍为 2,实际 {len(paras)} —— "
+            f"编辑膨胀根因(段内空行被当作段落分隔符)回归"
+        )
+        # 第 2 段内部只剩单换行,无残留 \\n\\n。
+        assert "\n\n" not in paras[1].content_md
+        assert paras[1].content_md == "第二段第一行。\n第二段第二行(段内空行)。"
+
+
+def test_normalize_paragraph_content_pure_function():
+    """``_normalize_paragraph_content`` 纯函数边界:跨平台换行归一 + 连续空行
+    压成单换行 + 首尾 strip。无需 DB,锁定规整语义本身。"""
+    from app.infrastructure.langgraph.nodes._persist import _normalize_paragraph_content
+
+    # \r\n (Windows) 归一为 \n
+    assert _normalize_paragraph_content("a\r\nb") == "a\nb"
+    # 单独 \r (老 Mac) 也归一
+    assert _normalize_paragraph_content("a\rb") == "a\nb"
+    # 连续空行(含 3+)压成单换行 —— 消除编辑膨胀根因
+    assert _normalize_paragraph_content("a\n\n\nb") == "a\nb"
+    # 段内空行压平
+    assert _normalize_paragraph_content("行1\n\n行2") == "行1\n行2"
+    # 首尾空白 strip
+    assert _normalize_paragraph_content("\n\n内容\n\n") == "内容"
+    # 无空行的普通内容原样(仅 strip)
+    assert _normalize_paragraph_content("普通段落。") == "普通段落。"
+    # 空串安全(不会因 strip 报错)
+    assert _normalize_paragraph_content("") == ""

@@ -268,7 +268,7 @@ async def finish_stage(
     result_summary: dict[str, Any],
     article_version_id: uuid.UUID | None = None,
     reflection_round_id: uuid.UUID | None = None,
-    elapsed_ms: int | None = None,
+    usage: dict[str, int] | None = None,
 ) -> None:
     """Transition the stage to COMPLETED, persist, emit STAGE_COMPLETED.
 
@@ -285,7 +285,7 @@ async def finish_stage(
         article_version_id=article_version_id,
         reflection_round_id=reflection_round_id,
         finished_at=_stage_now(),
-        elapsed_ms=elapsed_ms,
+        usage=usage,
     )
     from app.infrastructure.db.session import transaction
 
@@ -325,22 +325,29 @@ async def fail_stage(ctx: NodeContext, *, stage: TaskRunStage) -> None:
 # ---- Prompt helpers ----
 
 def build_system_message(state: dict[str, Any], role: str) -> str:
-    """Assemble the per-actor system prompt (5 elements, in order):
+    """Assemble the per-actor system prompt, ordered for prompt-cache friendliness.
 
-    当前角色(含自评维度，只 reflector) → 写作风格 → 输出方式(只列
-    当前角色的工具) → 系统级原则（其他原则，所有 actor 共有）.
+    GLM/MiniMax 的 prompt cache 按 messages 前缀逐 token 匹配，而 system
+    message 在 ``messages[0]`` 是前缀起点。因此把**所有角色共享、run 内不变**
+    的内容压到最前（稳定前缀层），把**角色/上下文专属**的内容放到末尾
+    （差异层）——这样不同角色共享一个长稳定前缀，角色切换不再让缓存从第
+    一个 token 起失效（见 docs/llm-token-usage-diagnosis 优化点 1）。
 
-    Replaces the old shared 7-element system + separate role HumanMessage.
-    Dropped per user decision: 角色定位固定文案(融入角色行)、最多反思轮数
-    (不该告诉 LLM)、引用要求(phase 2 删除)、以及单独的 role HumanMessage
-    (改为动态拼进 system). The self-eval rubric (事实性/风格匹配/可读性 +
-    ai_score) lives ONLY in the reflector's system — drafter/rewriter no
-    longer carry scoring logic, which is what used to blur the three actors.
+    段顺序：
+      稳定前缀层（所有角色一致、run 内不变）：
+        写作风格 → 创作指引 → KB 边界原则 → WEB 原则（web 开启时）
+      差异层（紧邻 user message）：
+        task_memory（drafter/rewriter）→ 返工建议（drafter/rewriter）
+        → paragraph_mode（drafter/rewriter）→ 角色行 → 自评维度（reflector）
+        → 输出方式
 
-    系统级原则段是第五元素，与前 4 段并列，不分角色差异。它的位置在
-    output-method 之后是有意的：让"调用哪个工具 / 输出什么格式"和"如何
-    对待 KB 资料"这两条最权威规则紧贴在一起、且都处于系统提示最后位置。
-    未来若有新的全局规则，按同一模式继续 ``parts.append(...)`` 即可。
+    设计要点：
+      - ``role_line`` 是角色分歧点，放差异层（非首位），让稳定前缀不被破坏。
+      - drafter/rewriter 共有段（task_memory/返工/paragraph_mode）集中在
+        ``role_line`` 之前，延长 drafter↔rewriter 的二次前缀。
+      - 输出方式仍放最后（紧邻 user），沿用 recency 强化 tool_call 的意图。
+      - KB 边界从原"最后"挪到稳定层，牺牲一点 recency 换缓存命中（诊断
+        文档已论证）；它是明确硬规则，LLM 仍能遵守。
     """
     style = str(state.get(K_STYLE_DESCRIPTION, "") or "").strip()
     writing_guidance = str(state.get(K_WRITING_GUIDANCE, "") or "").strip()
@@ -350,29 +357,30 @@ def build_system_message(state: dict[str, Any], role: str) -> str:
     )
     role_line = role_line_factory()
 
-    parts: list[str] = [role_line]
-    # 自评维度只在 reflector 拼（drafter/rewriter 不打分）。文本由
-    # ``prompt.actor.format.rubric`` 提供（static 文案，无占位符），
-    # ``cache.get`` 永远返回非空文本（miss 时回退 registry default）。
-    if role == _ROLE_REFLECTOR:
-        parts.append(prompt_cache.get("prompt.actor.format.rubric"))
+    # ── 稳定前缀层（所有角色共享、run 内不变 → 进入 prompt-cache 前缀）──
+    # 顺序经诊断文档优化点 1 论证：稳定内容前置、角色差异后置，让不同角色
+    # 共享长稳定前缀、角色切换不再让缓存从第一个 token 起失效。
+    parts: list[str] = []
     if style:
         parts.append("写作风格要求（务必遵循）：\n" + style)
-    # 创作指引(用户自定义提示词): 和写作风格一样每个 actor 都注入。位置在
-    # 写作风格之后(同为「用户对输出的创作要求」一类)。空则省略该段。
+    # 创作指引(用户自定义提示词): 和写作风格一样每个 actor 都注入。空则省略。
     if writing_guidance:
         parts.append("创作指引（务必遵循）：\n" + writing_guidance)
-    # 任务级长期记忆（历次用户纠正 + AI 反思沉淀）。和返工建议一样只注入给
-    # drafter/rewriter——reflector 打分时不带，避免历史教训干扰自评客观性。
-    # 空则省略该段。位置在「写作风格」之后、「返工建议」之前：先长期教训，
-    # 后本次具体指令。
+    # KB 边界 + WEB 原则是常量、所有角色一致。从原"最后"挪到稳定层，牺牲一点
+    # recency 换缓存命中（诊断文档已论证）；是明确硬规则，LLM 仍能遵守。
+    parts.append(_SYSTEM_PRINCIPLES_KB_BOUNDARY)
+    if state.get(K_WEB_SEARCH_ENABLED):
+        parts.append(_SYSTEM_PRINCIPLES_WEB)
+
+    # ── 差异层（角色/上下文专属，紧邻 user message）──
+    # drafter/rewriter 共有段（task_memory/返工/paragraph_mode）集中在 role_line
+    # 之前，延长 drafter↔rewriter 的二次前缀；role_line 才是它们之间的硬分歧点。
     task_memory = str(state.get(K_TASK_MEMORY, "") or "").strip()
     if task_memory and role != _ROLE_REFLECTOR:
         parts.append(
             "任务历史注意事项（本任务历次反馈与反思的沉淀，请参考、避免重蹈覆辙）：\n"
             + task_memory
         )
-    # 返工建议只注入给改写类角色（drafter/rewriter）；reflector 评分时不注入。
     rework_suggestion = str(state.get(K_REWORK_SUGGESTION, "") or "").strip()
     if rework_suggestion and role != _ROLE_REFLECTOR:
         parts.append("返工建议（本次为返工，请据此改进）：\n" + rework_suggestion)
@@ -380,18 +388,21 @@ def build_system_message(state: dict[str, Any], role: str) -> str:
             parts.append(
                 "本次为返工：会话中已提供「上一版正文」，请以它为基础改进，不要从头重写。"
             )
-    if tool_name:
-        parts.append(f"输出方式：调用 {tool_name} 结构化工具产出结果。")
     # 分段生成模式提示：只在 paragraph_mode=True 且非 reflector 时注入
     # (reflector 评审完整 version,不分段)。文案由 prompt.actor.format.paragraph_mode
     # 提供 (admin 可热改),指导 LLM「一次一段、is_finished 终止」。
     if state.get(K_PARAGRAPH_MODE) and role != _ROLE_REFLECTOR:
         parts.append(prompt_cache.get("prompt.actor.format.paragraph_mode"))
-    # 第五元素：系统级原则（其他原则）。位置紧接 output-method 之后。
-    # 内容覆盖引用材料边界——drafter/reflector/rewriter 三个 actor 都需要。
-    parts.append(_SYSTEM_PRINCIPLES_KB_BOUNDARY)
-    if state.get(K_WEB_SEARCH_ENABLED):
-        parts.append(_SYSTEM_PRINCIPLES_WEB)
+
+    # 角色专属（分歧点）：role_line → 自评维度(reflector) → 输出方式。
+    # 输出方式仍放最后，紧邻 user message，沿用 recency 强化 tool_call 的意图。
+    parts.append(role_line)
+    if role == _ROLE_REFLECTOR:
+        # 自评维度只在 reflector 拼（drafter/rewriter 不打分）。文本由
+        # prompt.actor.format.rubric 提供（static 文案），miss 时回退 registry default。
+        parts.append(prompt_cache.get("prompt.actor.format.rubric"))
+    if tool_name:
+        parts.append(f"输出方式：调用 {tool_name} 结构化工具产出结果。")
     return "\n\n".join(p for p in parts if p)
 
 
