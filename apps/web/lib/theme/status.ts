@@ -103,6 +103,7 @@ export const EVENT_LABEL: Record<string, string> = {
   STAGE_STARTED: '阶段开始',
   STAGE_COMPLETED: '阶段完成',
   PARAGRAPH_STREAMED: '段落生成中',
+  STYLE_DIAGNOSIS_COMPLETED: '风格诊断完成',
 };
 
 /** Terminal event types — the event_bridge surfaces these as toasts. */

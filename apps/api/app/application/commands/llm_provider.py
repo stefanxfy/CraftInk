@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -42,16 +42,13 @@ class CreateProviderConfigCommand:
 
     display_name: str
     preset_key: Optional[str]  # MINIMAX / GLM / CUSTOM / None
-    base_url: str
-    api_key: str  # plaintext — encrypted inside the handler
-    model_name: str
-    temperature: float = 0.7
-    max_tokens: int = 2048
-    timeout_seconds: int = 60
+    modality: str = "TEXT"  # TEXT / IMAGE / VIDEO / AUDIO — 一模态一配置
+    base_url: str = ""
+    api_key: str = ""  # plaintext — encrypted inside the handler
+    model_name: str = ""  # default model (typically one of `models`)
+    models: list = field(default_factory=list)  # list[str] — same-modality model names
+    settings: dict = field(default_factory=dict)  # modality-specific config JSON
     allow_private_network: bool = False
-    # GLM-family thinking toggle. Default ON: reasoning models are
-    # designed around CoT; non-reasoning models should set False.
-    thinking_enabled: bool = True
 
 
 class CreateProviderConfigHandler:
@@ -66,14 +63,13 @@ class CreateProviderConfigHandler:
         config = LlmProviderConfig(
             display_name=cmd.display_name,
             preset_key=cmd.preset_key,
+            modality=cmd.modality,
             base_url=cmd.base_url,
             api_key_ciphertext=ciphertext,
             model_name=cmd.model_name,
-            temperature=cmd.temperature,
-            max_tokens=cmd.max_tokens,
-            timeout_seconds=cmd.timeout_seconds,
+            models=list(cmd.models),
+            settings=dict(cmd.settings),
             allow_private_network=cmd.allow_private_network,
-            thinking_enabled=cmd.thinking_enabled,
             is_active=True,
         )
         await self._repo.add(config)

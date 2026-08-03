@@ -514,6 +514,10 @@ async def list_run_stages(
             "started_at": s.started_at.isoformat() if s.started_at else None,
             "finished_at": s.finished_at.isoformat() if s.finished_at else None,
             "elapsed_ms": s.elapsed_ms,
+            "prompt_tokens": s.prompt_tokens,
+            "completion_tokens": s.completion_tokens,
+            "total_tokens": s.total_tokens,
+            "cached_tokens": s.cached_tokens,
             "created_at": s.created_at.isoformat() if s.created_at else None,
         }
         for s in stages
@@ -563,6 +567,10 @@ async def list_run_stages(
                     "started_at": None,
                     "finished_at": reviewed_at,
                     "elapsed_ms": None,
+                    "prompt_tokens": None,
+                    "completion_tokens": None,
+                    "total_tokens": None,
+                    "cached_tokens": None,
                     "created_at": reviewed_at,
                 }
             )

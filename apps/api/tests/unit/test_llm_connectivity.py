@@ -96,9 +96,6 @@ def config(cipher: ApiKeyCipher) -> LlmProviderConfig:
         base_url="https://api.example.com/v1",
         api_key_ciphertext=cipher.encrypt("sk-test"),
         model_name="example-7b",
-        temperature=0.7,
-        max_tokens=2048,
-        timeout_seconds=60,
         allow_private_network=False,
         is_active=True,
     )
@@ -117,7 +114,6 @@ async def test_loopback_host_returns_url_not_allowed(cipher: ApiKeyCipher) -> No
         base_url="http://localhost:11434/v1",
         api_key_ciphertext=cipher.encrypt("sk-x"),
         model_name="llama3",
-        temperature=0.7, max_tokens=2048, timeout_seconds=60,
         allow_private_network=False, is_active=True,
     )
     fake = _FakeFactory(_ScriptedPing([]))
@@ -136,7 +132,6 @@ async def test_private_ip_returns_url_not_allowed(cipher: ApiKeyCipher) -> None:
         base_url="http://10.0.0.5:8000/v1",
         api_key_ciphertext=cipher.encrypt("sk-x"),
         model_name="m",
-        temperature=0.7, max_tokens=2048, timeout_seconds=60,
         allow_private_network=False, is_active=True,
     )
     fake = _FakeFactory(_ScriptedPing([]))
@@ -153,7 +148,6 @@ async def test_allow_private_network_bypasses_loopback_guard(cipher: ApiKeyCiphe
         base_url="http://10.0.0.5:8000/v1",
         api_key_ciphertext=cipher.encrypt("sk-x"),
         model_name="m",
-        temperature=0.7, max_tokens=2048, timeout_seconds=60,
         allow_private_network=True, is_active=True,
     )
     fake = _FakeFactory(_ScriptedPing([]))
@@ -176,8 +170,7 @@ async def test_auth_failed_propagates(cipher: ApiKeyCipher) -> None:
         id=uuid.uuid4(), display_name="t", preset_key=None,
         base_url="https://api.example.com/v1",
         api_key_ciphertext=cipher.encrypt("sk-wrong"),
-        model_name="m", temperature=0.7, max_tokens=2048,
-        timeout_seconds=60, allow_private_network=False, is_active=True,
+        model_name="m", allow_private_network=False, is_active=True,
     )
     fake = _FakeFactory(_ScriptedPing([ProviderError("401 bad key", code="AUTH_FAILED")]))
     tester = ConnectivityTester(factory=fake)
@@ -192,8 +185,7 @@ async def test_timeout_returns_timeout_code(cipher: ApiKeyCipher) -> None:
         id=uuid.uuid4(), display_name="t", preset_key=None,
         base_url="https://api.example.com/v1",
         api_key_ciphertext=cipher.encrypt("sk-x"),
-        model_name="m", temperature=0.7, max_tokens=2048,
-        timeout_seconds=1, allow_private_network=False, is_active=True,
+        model_name="m", settings={"timeout_seconds": 1}, allow_private_network=False, is_active=True,
     )
 
     class _SlowPing:
@@ -215,8 +207,7 @@ async def test_unknown_exception_becomes_provider_unreachable(cipher: ApiKeyCiph
         id=uuid.uuid4(), display_name="t", preset_key=None,
         base_url="https://api.example.com/v1",
         api_key_ciphertext=cipher.encrypt("sk-x"),
-        model_name="m", temperature=0.7, max_tokens=2048,
-        timeout_seconds=60, allow_private_network=False, is_active=True,
+        model_name="m", allow_private_network=False, is_active=True,
     )
     fake = _FakeFactory(_ScriptedPing([RuntimeError("DNS exploded")]))
     tester = ConnectivityTester(factory=fake)
@@ -231,8 +222,7 @@ async def test_happy_path_returns_ok(cipher: ApiKeyCipher) -> None:
         id=uuid.uuid4(), display_name="t", preset_key=None,
         base_url="https://api.example.com/v1",
         api_key_ciphertext=cipher.encrypt("sk-good"),
-        model_name="m", temperature=0.7, max_tokens=2048,
-        timeout_seconds=60, allow_private_network=False, is_active=True,
+        model_name="m", allow_private_network=False, is_active=True,
     )
     fake = _FakeFactory(_ScriptedPing([]))
     tester = ConnectivityTester(factory=fake)
@@ -267,8 +257,7 @@ async def test_handler_stamps_last_connected_at_on_success(cipher: ApiKeyCipher)
         id=uuid.uuid4(), display_name="t", preset_key=None,
         base_url="https://api.example.com/v1",
         api_key_ciphertext=cipher.encrypt("sk-good"),
-        model_name="m", temperature=0.7, max_tokens=2048,
-        timeout_seconds=60, allow_private_network=False, is_active=True,
+        model_name="m", allow_private_network=False, is_active=True,
         last_connected_at=None,
     )
     repo = _FakeRepo(cfg)
@@ -286,8 +275,7 @@ async def test_handler_skips_stamp_on_failure(cipher: ApiKeyCipher) -> None:
         id=uuid.uuid4(), display_name="t", preset_key=None,
         base_url="https://api.example.com/v1",
         api_key_ciphertext=cipher.encrypt("sk-bad"),
-        model_name="m", temperature=0.7, max_tokens=2048,
-        timeout_seconds=60, allow_private_network=False, is_active=True,
+        model_name="m", allow_private_network=False, is_active=True,
         last_connected_at=None,
     )
     repo = _FakeRepo(cfg)
@@ -329,9 +317,6 @@ async def test_create_command_persists_encrypted_key() -> None:
         base_url="https://open.bigmodel.cn/api/paas/v4",
         api_key="sk-plaintext-supersecret",
         model_name="glm-4-plus",
-        temperature=0.5,
-        max_tokens=2048,
-        timeout_seconds=60,
         allow_private_network=False,
     )
     out = await handler.execute(cmd)

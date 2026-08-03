@@ -42,6 +42,25 @@ _PERMISSIONS_POLICY = (
 )
 
 
+def _is_publish_image_endpoint(path: str) -> bool:
+    """Match ``/v1/tasks/{task_id}/article-versions/{version_id}/publish/images/{name}``.
+
+    These are static PNGs (mermaid renders) served by ``serve_publish_image``
+    in ``routes/publish.py``. They must be loadable cross-origin so a page on
+    a different origin (dev: frontend :3000 → API :8000) can render them in
+    an ``<img>``. Without the carve-out the browser blocks the load with
+    ``net::ERR_BLOCKED_BY_RESPONSE.NotSameOrigin`` because CORP defaults to
+    ``same-origin``. 2026-08-01 fix for publish-preview broken images.
+
+    We match on the ``/publish/images/`` suffix rather than parsing the UUIDs
+    so the matcher stays decoupled from route shape — the prefix ``/v1/tasks/``
+    is already implied because this middleware is mounted under the API app
+    and prefix. ``scope["path"]`` is URL-decoded by Starlette, so the literal
+    segment is reliable.
+    """
+    return "/publish/images/" in path
+
+
 def _build_csp(is_production: bool) -> str:
     """Return the Content-Security-Policy value.
 
@@ -85,16 +104,28 @@ class SecurityHeadersMiddleware:
             await self.app(scope, receive, send)
             return
 
+        is_image_endpoint = _is_publish_image_endpoint(scope.get("path", ""))
+
         async def send_wrapper(message):
             if message["type"] == "http.response.start":
                 headers = list(message.get("headers") or [])
-                headers.extend(self._static_headers())
+                headers.extend(self._static_headers(is_image_endpoint))
                 message["headers"] = headers
             await send(message)
 
         await self.app(scope, receive, send_wrapper)
 
-    def _static_headers(self) -> list[tuple[bytes, bytes]]:
+    def _static_headers(self, is_image_endpoint: bool = False) -> list[tuple[bytes, bytes]]:
+        # CORP ``same-origin`` blocks cross-origin <img>/<script>/<link>
+        # embedding. API JSON endpoints don't need CORP at all — they're loaded
+        # via XHR/fetch which uses CORS, not CORP. Static assets served from
+        # the API (publish preview PNGs only — see _is_publish_image_endpoint)
+        # must be loadable from another origin, so we relax CORP to
+        # ``cross-origin`` for those paths. Other endpoints keep the strict
+        # ``same-origin`` default. 2026-08-01 fix for publish-preview images
+        # blocked by net::ERR_BLOCKED_BY_RESPONSE.NotSameOrigin.
+        corp_value = b"cross-origin" if is_image_endpoint else b"same-origin"
+
         headers: list[tuple[bytes, bytes]] = [
             (b"content-security-policy", self._csp.encode("ascii")),
             (b"x-content-type-options", b"nosniff"),
@@ -102,7 +133,7 @@ class SecurityHeadersMiddleware:
             (b"referrer-policy", b"no-referrer"),
             (b"permissions-policy", _PERMISSIONS_POLICY.encode("ascii")),
             (b"cross-origin-opener-policy", b"same-origin"),
-            (b"cross-origin-resource-policy", b"same-origin"),
+            (b"cross-origin-resource-policy", corp_value),
         ]
         if self._hsts_enabled:
             # 1 year + subdomains — adjust if we ever split the API

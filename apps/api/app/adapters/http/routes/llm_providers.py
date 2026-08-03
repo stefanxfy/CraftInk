@@ -1,13 +1,14 @@
-"""LLM provider HTTP routes (US6).
+"""LLM provider HTTP routes (US6). 一模态一配置 (migration 0023).
 
-Supports two preset keys (MINIMAX/GLM) plus CUSTOM. API keys are never
-returned in plaintext after creation — only `masked(...)` placeholders.
+A config row = one modality (TEXT/IMAGE/VIDEO/AUDIO). Same account multi-
+modality = multiple rows (api_key repeated). ``settings`` carries modality-
+specific config; ``models`` is a list of same-modality model names;
+``model_name`` is the default. API keys are never returned in plaintext.
 """
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, status
 from pydantic import BaseModel, Field, HttpUrl, field_validator
@@ -20,7 +21,6 @@ from app.infrastructure.security.api_key_cipher import ApiKeyCipher
 from app.infrastructure.security.url_guard import UrlSafetyGuard
 
 from app.adapters.persistence.llm_repository import LlmProviderRepositoryImpl
-from app.adapters.llm.factory import LlmProviderFactory
 from app.adapters.llm.presets import PRESETS
 from app.application.commands.llm_provider import (
     CreateProviderConfigCommand,
@@ -32,23 +32,24 @@ from app.application.commands.llm_provider import (
 
 router = APIRouter()
 
+Modality = Literal["TEXT", "IMAGE", "VIDEO", "AUDIO"]
+
 
 # -------- pydantic models --------
 
 class CreateProviderBody(BaseModel):
     display_name: str = Field(min_length=1, max_length=120)
     preset_key: Optional[str] = "MINIMAX"  # MINIMAX / GLM / CUSTOM
+    modality: Modality = "TEXT"
     base_url: HttpUrl
     api_key: str = Field(min_length=8, max_length=512)
-    model_name: str = Field(min_length=1, max_length=120)
-    temperature: float = Field(default=0.7, ge=0.0, le=2.0)
-    max_tokens: int = Field(default=2048, ge=8, le=32_768)
-    timeout_seconds: int = Field(default=60, ge=1, le=600)
+    model_name: str = Field(min_length=1, max_length=120)  # default model
+    # Same-modality model names. model_name above should be one of these.
+    models: list[str] = Field(default_factory=list)
+    # Modality-specific config (TEXT: temperature/max_tokens/thinking_enabled/
+    # timeout_seconds; IMAGE: aspect_ratio/response_format/n).
+    settings: dict = Field(default_factory=dict)
     allow_private_network: bool = False
-    # GLM-family thinking toggle (CoT). Default ON; admin flips OFF for
-    # non-reasoning models. Mirrors ``LlmProviderConfig.thinking_enabled``
-    # + alembic migration 0006. (US6 / FR-022a)
-    thinking_enabled: bool = True
 
     @field_validator("preset_key")
     @classmethod
@@ -69,11 +70,9 @@ class UpdateProviderBody(BaseModel):
     base_url: Optional[HttpUrl] = None
     api_key: Optional[str] = Field(default=None, min_length=8, max_length=512)
     model_name: Optional[str] = Field(default=None, min_length=1, max_length=120)
-    temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
-    max_tokens: Optional[int] = Field(default=None, ge=8, le=32_768)
-    timeout_seconds: Optional[int] = Field(default=None, ge=1, le=600)
+    models: Optional[list[str]] = None
+    settings: Optional[dict] = None
     allow_private_network: Optional[bool] = None
-    thinking_enabled: Optional[bool] = None
     is_active: Optional[bool] = None
 
 
@@ -92,13 +91,12 @@ def _to_dict(p: LlmProviderConfig, cipher: ApiKeyCipher) -> dict[str, Any]:
         "id": str(p.id),
         "display_name": p.display_name,
         "preset_key": p.preset_key,
+        "modality": p.modality,
         "base_url": p.base_url,
         "model_name": p.model_name,
-        "temperature": p.temperature,
-        "max_tokens": p.max_tokens,
-        "timeout_seconds": p.timeout_seconds,
+        "models": list(p.models),
+        "settings": dict(p.settings),
         "allow_private_network": p.allow_private_network,
-        "thinking_enabled": p.thinking_enabled,
         "is_active": p.is_active,
         "last_connected_at": p.last_connected_at,
         "api_key_masked": cipher.masked(plain),
@@ -122,10 +120,13 @@ async def list_presets():
 @router.get("")
 async def list_providers(
     only_active: bool = False,
+    modality: Optional[str] = None,
     session: AsyncSession = Depends(get_session),
 ):
     deps = _container(session)
     rows = await deps["providers"].list(only_active=only_active)
+    if modality:
+        rows = [r for r in rows if r.modality == modality]
     cipher = ApiKeyCipher()
     return {"data": [_to_dict(p, cipher) for p in rows]}
 
@@ -137,14 +138,13 @@ async def create_provider(body: CreateProviderBody, session: AsyncSession = Depe
     cmd = CreateProviderConfigCommand(
         display_name=body.display_name,
         preset_key=body.preset_key,
+        modality=body.modality,
         base_url=str(body.base_url),
         api_key=body.api_key,
         model_name=body.model_name,
-        temperature=body.temperature,
-        max_tokens=body.max_tokens,
-        timeout_seconds=body.timeout_seconds,
+        models=list(body.models),
+        settings=dict(body.settings),
         allow_private_network=body.allow_private_network,
-        thinking_enabled=body.thinking_enabled,
     )
     config = await handler.execute(cmd)
     cipher = ApiKeyCipher()
@@ -180,16 +180,12 @@ async def update_provider(
         config.api_key_ciphertext = cipher.encrypt(body.api_key)
     if body.model_name is not None:
         config.model_name = body.model_name
-    if body.temperature is not None:
-        config.temperature = body.temperature
-    if body.max_tokens is not None:
-        config.max_tokens = body.max_tokens
-    if body.timeout_seconds is not None:
-        config.timeout_seconds = body.timeout_seconds
+    if body.models is not None:
+        config.models = list(body.models)
+    if body.settings is not None:
+        config.settings = dict(body.settings)
     if body.allow_private_network is not None:
         config.allow_private_network = body.allow_private_network
-    if body.thinking_enabled is not None:
-        config.thinking_enabled = body.thinking_enabled
     if body.is_active is not None:
         config.is_active = body.is_active
     await deps["providers"].update(config)
@@ -202,7 +198,6 @@ async def delete_provider(provider_id: uuid.UUID, session: AsyncSession = Depend
     config = await deps["providers"].get(provider_id)
     if config is None:
         raise NotFoundError("provider not found")
-    # SQLModel doesn't expose delete on the adapter — perform directly via session.
     from sqlalchemy import delete
 
     from app.infrastructure.db.models import LlmProviderConfigORM

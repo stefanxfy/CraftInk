@@ -363,10 +363,18 @@ def usage_from(ai_message: AIMessage) -> dict[str, int] | None:
         return None
     try:
         elapsed_ms = int(getattr(ai_message, "_craftink_elapsed_ms", 0) or 0)
+        # Prompt-cache hits: langchain normalizes the openai-style
+        # ``prompt_tokens_details.cached_tokens`` onto
+        # ``input_token_details.cache_read``. Absent → 0 (provider / model
+        # without prompt caching). Drives the stage UI's 缓存率
+        # (cached_tokens / prompt_tokens).
+        input_details = um.get("input_token_details") or {}
+        cached_tokens = int(input_details.get("cache_read", 0) or 0)
         return {
             "prompt_tokens": int(um.get("input_tokens", 0)),
             "completion_tokens": int(um.get("output_tokens", 0)),
             "total_tokens": int(um.get("total_tokens", 0)),
+            "cached_tokens": max(0, cached_tokens),
             "elapsed_ms": max(0, elapsed_ms),
         }
     except (TypeError, ValueError):

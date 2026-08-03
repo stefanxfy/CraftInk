@@ -303,18 +303,35 @@ class LlmProviderConfigORM(SQLModel, table=True):
             nullable=True,
         ),
     )
+    modality: str = Field(
+        default="TEXT",  # TEXT / IMAGE / VIDEO / AUDIO — 一模态一配置
+        sa_column=Column(String(16), nullable=False, default="TEXT"),
+    )
     base_url: str = Field(sa_column=Column(String(512), nullable=False))
     api_key_ciphertext: str = Field(sa_column=Column(Text, nullable=False))
     model_name: str = Field(sa_column=Column(String(120), nullable=False))
-    temperature: float = Field(default=0.7, sa_column=Column(Integer, nullable=False))  # storage in ‰
-    max_tokens: int = Field(default=2048, sa_column=Column(Integer, nullable=False))
-    timeout_seconds: int = Field(default=60, sa_column=Column(Integer, nullable=False))
+    # Same-modality model names this config serves (e.g. ["image-01"]).
+    # ``model_name`` above is the default. See migration 0023 (一模态一配置).
+    models: list = Field(
+        default_factory=list,
+        sa_column=Column(
+            JSON().with_variant(JSONB(), "postgresql"),
+            nullable=False,
+            default=list,
+        ),
+    )
+    # Modality-specific config JSON. TEXT: {temperature, max_tokens,
+    # thinking_enabled, timeout_seconds}; IMAGE: {aspect_ratio, response_format,
+    # n}; VIDEO/AUDIO: {}. See migration 0023.
+    settings: dict = Field(
+        default_factory=dict,
+        sa_column=Column(
+            JSON().with_variant(JSONB(), "postgresql"),
+            nullable=False,
+            default=dict,
+        ),
+    )
     allow_private_network: bool = Field(default=False, sa_column=Column(Boolean, nullable=False))
-    # GLM-family thinking toggle (CoT). Default ON: reasoning models are
-    # designed around CoT; flipping this OFF reverts them to short,
-    # lower-quality outputs. Admin's responsibility to disable on
-    # non-reasoning models. See ``alembic/versions/0006_*.py``.
-    thinking_enabled: bool = Field(default=True, sa_column=Column(Boolean, nullable=False))
     is_active: bool = Field(default=True, sa_column=Column(Boolean, nullable=False))
     last_connected_at: Optional[datetime] = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
@@ -372,6 +389,155 @@ class WebSearchProviderConfigORM(SQLModel, table=True):
     updated_at: datetime = Field(
         default_factory=_utc_now,
         sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+
+
+class PlatformCredentialORM(SQLModel, table=True):
+    """Platform publish credentials (首发: 微信公众号; 预留知乎/小红书).
+
+    Mirrors ``WebSearchProviderConfigORM``. ``app_secret`` is AES-GCM
+    encrypted via :class:`ApiKeyCipher` (``access_token`` is NOT stored here
+    — short-lived, cached in Redis TTL, see design §4.4). ``platform`` is
+    String (not PG ENUM) so adding a platform is a code-only change — no
+    ALTER TYPE; mirrors ``preset_key``.
+    """
+
+    __tablename__ = "platform_credentials"
+    __table_args__ = (UniqueConstraint("platform", "app_id"),)
+
+    id: uuid.UUID = Field(
+        default_factory=uuid.uuid4,
+        sa_column=Column(UUID(as_uuid=True), primary_key=True),
+    )
+    platform: str = Field(sa_column=Column(String(32), nullable=False))
+    app_id: str = Field(sa_column=Column(String(128), nullable=False))
+    app_secret_ciphertext: str = Field(sa_column=Column(Text, nullable=False))
+    is_active: bool = Field(default=True, sa_column=Column(Boolean, nullable=False))
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+    updated_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+
+
+class PublishJobORM(SQLModel, table=True):
+    """PublishJob (方案 A, 独立发布任务, 不侵入 ArticleTask 状态机). design §5.1.
+
+    ``article_version_id`` / ``task_id`` 存纯 UUID (不加 FK, 解耦版本表迁移);
+    ``task_id`` 冗余让进度事件挂 task WS 流。``beautify_annotations`` 用 JSON
+    (跨 sqlite/pg; Phase 4 LLM 美化标注)。
+
+    三阶段子状态 (2026-08-01 扩展):
+      preprocess: mermaid→PNG (可扩展封面生成等)
+      render:     MD → HTML (主题渲染 + LLM 美化)
+      publish:    推平台
+    每阶段独立 PENDING/RUNNING/SUCCESS/FAILED; 顶层 ``status`` 由子状态派生。
+    老 job (子状态全 NULL) 由 domain 层视为 PENDING。
+    """
+
+    __tablename__ = "publish_jobs"
+
+    id: uuid.UUID = Field(
+        default_factory=uuid.uuid4,
+        sa_column=Column(UUID(as_uuid=True), primary_key=True),
+    )
+    article_version_id: uuid.UUID = Field(sa_column=Column(UUID(as_uuid=True), nullable=False))
+    task_id: uuid.UUID = Field(sa_column=Column(UUID(as_uuid=True), nullable=False))
+    platform: str = Field(default="wechat", sa_column=Column(String(32), nullable=False))
+    theme_id: str = Field(default="moyu-green", sa_column=Column(String(64), nullable=False))
+    # 顶层 status: PENDING/RUNNING/AWAITING_CONFIRM/PUBLISHED/FAILED (domain 派生)
+    status: str = Field(default="PENDING", sa_column=Column(String(32), nullable=False))
+    prepared_markdown: Optional[str] = Field(default=None, sa_column=Column(Text, nullable=True))
+    preview_html: Optional[str] = Field(default=None, sa_column=Column(Text, nullable=True))
+    beautify_annotations: Optional[dict] = Field(default=None, sa_column=Column(JSON, nullable=True))
+    cover_src: Optional[str] = Field(default=None, sa_column=Column(Text, nullable=True))
+    media_id: Optional[str] = Field(default=None, sa_column=Column(String(128), nullable=True))
+    error_code: Optional[str] = Field(default=None, sa_column=Column(String(64), nullable=True))
+    error_message: Optional[str] = Field(default=None, sa_column=Column(Text, nullable=True))
+    celery_task_id: Optional[str] = Field(default=None, sa_column=Column(String(64), nullable=True))
+    started_at: Optional[datetime] = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+    finished_at: Optional[datetime] = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+    updated_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+
+    # ---- preprocess 子阶段字段 (2026-08-01 加) ----
+    preprocess_status: str = Field(
+        default="PENDING",
+        sa_column=Column(String(16), nullable=False, server_default=text("'PENDING'")),
+    )
+    preprocess_started_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    preprocess_finished_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    preprocess_images_count: int = Field(
+        default=0, sa_column=Column(Integer, nullable=False, server_default=text("0"))
+    )
+    preprocess_images_failed: int = Field(
+        default=0, sa_column=Column(Integer, nullable=False, server_default=text("0"))
+    )
+    preprocess_errors: list = Field(
+        default_factory=list,
+        sa_column=Column(
+            JSON().with_variant(JSONB(), "postgresql"),
+            nullable=False,
+            server_default=text("'[]'"),
+        ),
+    )
+    preprocess_output_dir: Optional[str] = Field(
+        default=None, sa_column=Column(String(512), nullable=True)
+    )
+    preprocess_error_code: Optional[str] = Field(
+        default=None, sa_column=Column(String(64), nullable=True)
+    )
+    preprocess_error_message: Optional[str] = Field(
+        default=None, sa_column=Column(Text, nullable=True)
+    )
+
+    # ---- render 子阶段字段 (theme_id/preview_html/prepared_markdown/beautify_annotations 复用老字段) ----
+    render_status: str = Field(
+        default="PENDING",
+        sa_column=Column(String(16), nullable=False, server_default=text("'PENDING'")),
+    )
+    render_started_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    render_finished_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    render_error_code: Optional[str] = Field(
+        default=None, sa_column=Column(String(64), nullable=True)
+    )
+    render_error_message: Optional[str] = Field(
+        default=None, sa_column=Column(Text, nullable=True)
+    )
+
+    # ---- publish 子阶段字段 (media_id 复用老字段) ----
+    publish_status: str = Field(
+        default="PENDING",
+        sa_column=Column(String(16), nullable=False, server_default=text("'PENDING'")),
+    )
+    publish_started_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    publish_finished_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    publish_error_code: Optional[str] = Field(
+        default=None, sa_column=Column(String(64), nullable=True)
+    )
+    publish_error_message: Optional[str] = Field(
+        default=None, sa_column=Column(Text, nullable=True)
     )
 
 
@@ -602,6 +768,101 @@ class ReviewORM(SQLModel, table=True):
     )
 
 
+class StyleEvolutionProposalORM(SQLModel, table=True):
+    """One style-evolution diagnosis + its human verdict (self-evolving style).
+
+    Doubles as the style's evolution memory: future diagnoses read a style's
+    recent decided rows via ``recent_for_style`` so the LLM avoids re-
+    suggesting rejected directions. See ``docs/style-self-evolution-design.md``.
+
+    ``root_cause=STYLE`` rows carry ``proposed_version_id`` → a dormant
+    ``source='AI'`` ``WritingStyleVersionORM``; ``NON_STYLE`` / ``PARSE_FAILED``
+    carry NULL. No FK on ``proposed_version_id`` — REJECT deletes the candidate
+    (§7) and a FK would block that. ``triggered_by_*`` are audit snapshots
+    (no FK) so memory survives source-row changes.
+    """
+
+    __tablename__ = "style_evolution_proposals"
+
+    id: uuid.UUID = Field(
+        default_factory=uuid.uuid4,
+        sa_column=Column(UUID(as_uuid=True), primary_key=True),
+    )
+    style_id: uuid.UUID = Field(
+        sa_column=Column(
+            UUID(as_uuid=True),
+            ForeignKey("writing_styles.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        )
+    )
+    # Audit snapshots — no FK (see class docstring).
+    triggered_by_task_id: uuid.UUID = Field(
+        sa_column=Column(UUID(as_uuid=True), nullable=False)
+    )
+    triggered_by_review_id: uuid.UUID = Field(
+        sa_column=Column(UUID(as_uuid=True), nullable=False)
+    )
+    triggered_by_version_id: uuid.UUID = Field(
+        sa_column=Column(UUID(as_uuid=True), nullable=False)
+    )
+    triggered_paragraph_ids: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(
+            JSON().with_variant(JSONB(), "postgresql"),
+            nullable=False,
+            default=list,
+        ),
+    )
+    root_cause: str = Field(
+        default="NON_STYLE",
+        sa_column=Column(
+            String(20),
+            nullable=False,
+            server_default=text("'NON_STYLE'"),
+        ),
+    )
+    diagnosis_report: str = Field(
+        default="",
+        sa_column=Column(Text, nullable=False, server_default=text("''")),
+    )
+    # No DB FK — REJECT deletes the candidate (§7).
+    proposed_version_id: Optional[uuid.UUID] = Field(
+        default=None, sa_column=Column(UUID(as_uuid=True), nullable=True)
+    )
+    # Audit snapshot of the WritingStyleVersion whose ``description`` was the
+    # diagnosis baseline (human-picked in rework modal, or task pin). No FK —
+    # survives version deletes. DISTINCT from ``triggered_by_version_id``
+    # (the ArticleVersion). Added 2026-07-30 (AC-14). NULL for rows created
+    # before this column existed.
+    diagnose_base_style_version_id: Optional[uuid.UUID] = Field(
+        default=None, sa_column=Column(UUID(as_uuid=True), nullable=True)
+    )
+    status: str = Field(
+        default="PENDING",
+        sa_column=Column(
+            String(20),
+            nullable=False,
+            server_default=text("'PENDING'"),
+        ),
+    )
+    decision_note: Optional[str] = Field(default=None, sa_column=Column(Text))
+    decided_by: Optional[uuid.UUID] = Field(
+        default=None, sa_column=Column(UUID(as_uuid=True), nullable=True)
+    )
+    decided_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+    updated_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+
+
 class UsageMetricORM(SQLModel, table=True):
     __tablename__ = "usage_metrics"
 
@@ -725,7 +986,42 @@ class TaskRunStageORM(SQLModel, table=True):
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
     elapsed_ms: Optional[int] = Field(default=None, sa_column=Column(Integer, nullable=True))
+    # Per-stage token usage (输入/输出/合计/缓存命中) — written by
+    # finish_stage from the actor's usage dict. Nullable so historical rows
+    # (pre-0018) and RUNNING stages stay valid (UI renders token only when
+    # total_tokens > 0).
+    prompt_tokens: Optional[int] = Field(default=None, sa_column=Column(Integer, nullable=True))
+    completion_tokens: Optional[int] = Field(default=None, sa_column=Column(Integer, nullable=True))
+    total_tokens: Optional[int] = Field(default=None, sa_column=Column(Integer, nullable=True))
+    cached_tokens: Optional[int] = Field(default=None, sa_column=Column(Integer, nullable=True))
     created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+
+
+class ImageStyleORM(SQLModel, table=True):
+    """文生图风格模板 (migration 0024). name 唯一; purpose ∈ COVER/BODY/GENERAL."""
+
+    __tablename__ = "image_styles"
+    __table_args__ = (UniqueConstraint("name"),)
+
+    id: uuid.UUID = Field(
+        default_factory=uuid.uuid4,
+        sa_column=Column(UUID(as_uuid=True), primary_key=True),
+    )
+    name: str = Field(sa_column=Column(String(120), nullable=False))
+    purpose: str = Field(sa_column=Column(String(16), nullable=False))  # COVER/BODY/GENERAL
+    prompt: str = Field(sa_column=Column(Text, nullable=False))
+    aspect_ratio: Optional[str] = Field(
+        default=None, sa_column=Column(String(16), nullable=True)
+    )
+    is_active: bool = Field(default=True, sa_column=Column(Boolean, nullable=False))
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+    updated_at: datetime = Field(
         default_factory=_utc_now,
         sa_column=Column(DateTime(timezone=True), server_default=func.now()),
     )
@@ -747,7 +1043,9 @@ __all__ = [
     "ParagraphORM",
     "ReflectionRoundORM",
     "ReviewORM",
+    "StyleEvolutionProposalORM",
     "UsageMetricORM",
     "TaskEventORM",
     "TaskRunStageORM",
+    "ImageStyleORM",
 ]

@@ -24,6 +24,9 @@ export type MaterialStatus = 'IMPORTING' | 'READY' | 'FAILED' | 'ARCHIVED';
 
 export type LlmPresetKey = 'MINIMAX' | 'GLM' | 'CUSTOM';
 
+/** Four model modalities. One LlmProviderConfig = one modality (migration 0023). */
+export type LlmModality = 'TEXT' | 'IMAGE' | 'VIDEO' | 'AUDIO';
+
 export interface PagedResult<T> {
   data: T[];
   meta?: { total: number; page: number; page_size: number };
@@ -170,6 +173,30 @@ export interface WritingStyleVersion {
   created_by: string | null;
 }
 
+/** A self-evolving-style diagnosis proposal + its human verdict (P5).
+ *  root_cause=STYLE carries a dormant source='AI' candidate version
+ *  (proposed_version_id); NON_STYLE/PARSE_FAILED carry null. After REJECT the
+ *  candidate row is deleted, so proposed_version_id dangles (no FK). */
+export type EvolutionProposalRootCause = 'STYLE' | 'NON_STYLE' | 'PARSE_FAILED';
+export type EvolutionProposalStatus = 'PENDING' | 'ACCEPTED' | 'ACCEPTED_EDITED' | 'REJECTED';
+
+export interface EvolutionProposal {
+  id: string;
+  style_id: string;
+  triggered_by_task_id: string | null;
+  triggered_by_review_id: string | null;
+  triggered_by_version_id: string | null;
+  triggered_paragraph_ids: string[];
+  root_cause: EvolutionProposalRootCause;
+  diagnosis_report: string;
+  proposed_version_id: string | null;
+  status: EvolutionProposalStatus;
+  decision_note: string | null;
+  decided_by: string | null;
+  decided_at: string | null;
+  created_at: string;
+}
+
 export interface StyleDetail extends WritingStyle {
   /** Rich snapshot: the current version hydrated by the route layer so
    *  the detail page can render the full state in one round-trip. */
@@ -305,6 +332,13 @@ export interface StageDto {
   started_at: string | null;
   finished_at: string | null;
   elapsed_ms: number | null;
+  /** Per-stage token usage (输入/输出/合计/缓存命中). Null for RUNNING /
+   *  REVIEWED / pre-token-tracking rows — the UI renders the token chip
+   *  only when total_tokens > 0. */
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  total_tokens: number | null;
+  cached_tokens: number | null;
   created_at: string | null;
 }
 
@@ -363,11 +397,15 @@ export interface LlmProviderDto {
   id: string;
   display_name: string;
   preset_key?: LlmPresetKey | null;
+  modality: LlmModality;
   base_url: string;
+  /** Default model (the one chat / image generation invokes). */
   model_name: string;
-  temperature: number;
-  max_tokens: number;
-  timeout_seconds: number;
+  /** Same-modality model names. */
+  models: string[];
+  /** Modality-specific config (TEXT: temperature/max_tokens/thinking_enabled/
+   *  timeout_seconds; IMAGE: aspect_ratio/response_format/n). */
+  settings: Record<string, unknown>;
   allow_private_network: boolean;
   is_active: boolean;
   last_connected_at?: string | null;
@@ -377,12 +415,15 @@ export interface LlmProviderDto {
 export interface CreateLlmProviderInput {
   display_name: string;
   preset_key?: LlmPresetKey;
+  modality: LlmModality;
   base_url: string;
   api_key: string;
+  /** Default model. */
   model_name: string;
-  temperature?: number;
-  max_tokens?: number;
-  timeout_seconds?: number;
+  /** Same-modality model names. */
+  models: string[];
+  /** Modality-specific config JSON. */
+  settings: Record<string, unknown>;
   allow_private_network?: boolean;
 }
 
@@ -394,10 +435,40 @@ export interface UpdateLlmProviderInput {
   base_url?: string;
   api_key?: string;
   model_name?: string;
-  temperature?: number;
-  max_tokens?: number;
-  timeout_seconds?: number;
+  models?: string[];
+  settings?: Record<string, unknown>;
   allow_private_network?: boolean;
+  is_active?: boolean;
+}
+
+// ---------- Image styles ----------
+
+export type ImageStylePurpose = 'COVER' | 'BODY' | 'GENERAL';
+
+export interface ImageStyleDto {
+  id: string;
+  name: string;
+  purpose: ImageStylePurpose;
+  prompt: string;
+  aspect_ratio?: string | null;
+  is_active: boolean;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface CreateImageStyleInput {
+  name: string;
+  purpose: ImageStylePurpose;
+  prompt: string;
+  aspect_ratio?: string | null;
+  is_active?: boolean;
+}
+
+export interface UpdateImageStyleInput {
+  name?: string;
+  purpose?: ImageStylePurpose;
+  prompt?: string;
+  aspect_ratio?: string | null;
   is_active?: boolean;
 }
 

@@ -301,9 +301,9 @@ def test_factory_chat_model_has_instrumented_client(
     cfg = LlmProviderConfig(
         id=1, display_name="t", preset_key=None,
         base_url="https://example/v1", api_key_ciphertext="x",
-        model_name="t", temperature=0.7, max_tokens=32768,
-        timeout_seconds=60, allow_private_network=False,
-        thinking_enabled=False, is_active=True, last_connected_at=None,
+        model_name="t",
+        allow_private_network=False,
+        is_active=True, last_connected_at=None,
         created_at=None,
     )
     m = build_chat_model(cfg, cipher=StubCipher())
@@ -328,9 +328,9 @@ def test_factory_with_skip_http_log_has_no_instrumented_client(
     cfg = LlmProviderConfig(
         id=1, display_name="t", preset_key=None,
         base_url="https://example/v1", api_key_ciphertext="x",
-        model_name="t", temperature=0.7, max_tokens=32768,
-        timeout_seconds=60, allow_private_network=False,
-        thinking_enabled=False, is_active=True, last_connected_at=None,
+        model_name="t",
+        allow_private_network=False,
+        is_active=True, last_connected_at=None,
         created_at=None,
     )
     m = build_chat_model(cfg, cipher=StubCipher(), skip_http_log=True)
@@ -355,9 +355,9 @@ def test_connectivity_probe_does_not_write_to_http_log(
     cfg = LlmProviderConfig(
         id=1, display_name="t", preset_key=None,
         base_url="https://example/v1", api_key_ciphertext="x",
-        model_name="t", temperature=0.7, max_tokens=8,  # schema min
-        timeout_seconds=2, allow_private_network=False,
-        thinking_enabled=False, is_active=True, last_connected_at=None,
+        model_name="t",
+        allow_private_network=False,
+        is_active=True, last_connected_at=None,
         created_at=None,
     )
 

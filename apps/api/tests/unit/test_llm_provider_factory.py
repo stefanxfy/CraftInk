@@ -60,18 +60,23 @@ def _config(
     timeout_seconds: int = 60,
     thinking_enabled: bool = True,
 ) -> LlmProviderConfig:
+    # migration 0023: chat params live in `settings` (TEXT modality).
     return LlmProviderConfig(
         id=uuid.uuid4(),
         display_name="Test Provider",
         preset_key=preset_key,
+        modality="TEXT",
         base_url=base_url,
         api_key_ciphertext=cipher.encrypt(api_key),
         model_name=model_name,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        timeout_seconds=timeout_seconds,
+        models=[model_name],
+        settings={
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "timeout_seconds": timeout_seconds,
+            "thinking_enabled": thinking_enabled,
+        },
         allow_private_network=False,
-        thinking_enabled=thinking_enabled,
         is_active=True,
     )
 
@@ -132,9 +137,6 @@ def test_build_chat_model_with_blank_base_url_is_rejected_by_domain(cipher: ApiK
             base_url="",
             api_key_ciphertext=cipher.encrypt("sk-x"),
             model_name="my-custom-model",
-            temperature=0.7,
-            max_tokens=2048,
-            timeout_seconds=60,
             allow_private_network=False,
             is_active=True,
         )
@@ -173,8 +175,7 @@ def test_build_chat_model_preset_fills_default_when_base_url_empty(cipher: ApiKe
             id=uuid.uuid4(),
             display_name="x", preset_key=GLM_PRESET.preset_key,
             base_url="", api_key_ciphertext=cipher.encrypt("sk"),
-            model_name="m", temperature=0.7, max_tokens=2048,
-            timeout_seconds=60, allow_private_network=False, is_active=True,
+            model_name="m", allow_private_network=False, is_active=True,
         )
 
 

@@ -25,8 +25,11 @@ from datetime import datetime, timezone
 from sqlalchemy import delete, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.adapters.persistence._mapping import evolution_proposal_from_orm
+from app.domain.style.evolution import StyleEvolutionProposal
 from app.domain.style.style import StyleVersion, WritingStyle
 from app.infrastructure.db.models import (
+    StyleEvolutionProposalORM,
     WritingStyleORM,
     WritingStyleVersionORM,
 )
@@ -314,3 +317,114 @@ class StyleRepositoryImpl:
             created_at=row.created_at,
             created_by=row.created_by,
         )
+
+
+class StyleEvolutionProposalRepositoryImpl:
+    """SQLAlchemy impl of ``StyleEvolutionProposalRepository``.
+
+    Mutate methods call ``flush()`` only; the surrounding ``get_session()``
+    owns commit/rollback (same convention as ``StyleRepositoryImpl``).
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def add(self, proposal: StyleEvolutionProposal) -> None:
+        orm = StyleEvolutionProposalORM(
+            id=proposal.id,
+            style_id=proposal.style_id,
+            triggered_by_task_id=proposal.triggered_by_task_id,
+            triggered_by_review_id=proposal.triggered_by_review_id,
+            triggered_by_version_id=proposal.triggered_by_version_id,
+            triggered_paragraph_ids=list(proposal.triggered_paragraph_ids),
+            root_cause=proposal.root_cause,
+            diagnosis_report=proposal.diagnosis_report,
+            proposed_version_id=proposal.proposed_version_id,
+            diagnose_base_style_version_id=proposal.diagnose_base_style_version_id,
+            status=proposal.status,
+            decision_note=proposal.decision_note,
+            decided_by=proposal.decided_by,
+            decided_at=proposal.decided_at,
+            created_at=proposal.created_at,
+            updated_at=proposal.updated_at,
+        )
+        self._session.add(orm)
+        await self._session.flush()
+
+    async def get(
+        self, proposal_id: uuid.UUID
+    ) -> StyleEvolutionProposal | None:
+        row = (
+            await self._session.execute(
+                select(StyleEvolutionProposalORM).where(
+                    StyleEvolutionProposalORM.id == proposal_id
+                )
+            )
+        ).scalar_one_or_none()
+        return None if row is None else evolution_proposal_from_orm(row)
+
+    async def list_for_style(
+        self,
+        style_id: uuid.UUID,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[StyleEvolutionProposal], int]:
+        stmt = select(StyleEvolutionProposalORM).where(
+            StyleEvolutionProposalORM.style_id == style_id
+        )
+        if status is not None:
+            stmt = stmt.where(StyleEvolutionProposalORM.status == status)
+        # PENDING surfaces first (actionable), then newest — so the review
+        # queue's open proposals sit on top of the history.
+        stmt = stmt.order_by(
+            (StyleEvolutionProposalORM.status != "PENDING"),
+            StyleEvolutionProposalORM.created_at.desc(),
+        ).limit(limit).offset(offset)
+        rows = (await self._session.execute(stmt)).scalars().all()
+
+        count_stmt = select(func.count(StyleEvolutionProposalORM.id)).where(
+            StyleEvolutionProposalORM.style_id == style_id
+        )
+        if status is not None:
+            count_stmt = count_stmt.where(
+                StyleEvolutionProposalORM.status == status
+            )
+        total = int((await self._session.execute(count_stmt)).scalar_one())
+        return [evolution_proposal_from_orm(r) for r in rows], total
+
+    async def update(self, proposal: StyleEvolutionProposal) -> None:
+        """Write the decision fields. Only verdict-derived columns are
+        touched; immutable audit columns (root_cause / proposed_version_id /
+        triggered_by_*) are never rewritten here."""
+        stmt = (
+            update(StyleEvolutionProposalORM)
+            .where(StyleEvolutionProposalORM.id == proposal.id)
+            .values(
+                status=proposal.status,
+                decision_note=proposal.decision_note,
+                decided_by=proposal.decided_by,
+                decided_at=proposal.decided_at,
+                updated_at=_utc_now(),
+            )
+        )
+        await self._session.execute(stmt)
+        await self._session.flush()
+
+    async def recent_for_style(
+        self, style_id: uuid.UUID, limit: int = 10
+    ) -> list[StyleEvolutionProposal]:
+        stmt = (
+            select(StyleEvolutionProposalORM)
+            .where(
+                StyleEvolutionProposalORM.style_id == style_id,
+                StyleEvolutionProposalORM.status.in_(
+                    ("ACCEPTED", "ACCEPTED_EDITED", "REJECTED")
+                ),
+            )
+            .order_by(StyleEvolutionProposalORM.created_at.desc())
+            .limit(limit)
+        )
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return [evolution_proposal_from_orm(r) for r in rows]

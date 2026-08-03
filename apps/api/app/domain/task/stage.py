@@ -54,6 +54,13 @@ class TaskRunStage(AggregateRoot):
     started_at: datetime | None = None
     finished_at: datetime | None = None
     elapsed_ms: int | None = None
+    # Token usage for the stage UI (输入/输出/合计/缓存). Populated by
+    # complete(usage=...) from the actor's usage_from / _merge_usage dict;
+    # None for RUNNING stages (no usage yet) or pre-token-tracking rows.
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+    cached_tokens: int | None = None
 
     def __post_init__(self) -> None:
         if self.stage_type not in STAGE_TYPES:
@@ -76,11 +83,19 @@ class TaskRunStage(AggregateRoot):
         reflection_round_id: uuid.UUID | None = None,
         finished_at: datetime | None = None,
         elapsed_ms: int | None = None,
+        usage: dict[str, int] | None = None,
     ) -> None:
         """Transition RUNNING → COMPLETED and attach the actor's outputs.
 
         ``reasoning_content`` is the model's CoT, passed through verbatim
         (no redaction — single-user project, user decision 2026-07).
+
+        ``usage`` is the actor's token + latency dict (``usage_from`` /
+        ``_merge_usage`` shape: prompt/completion/total/cached/elapsed).
+        When given it populates the four token columns + ``elapsed_ms`` so
+        the stage timeline can render token consumption beside the elapsed
+        time. ``elapsed_ms`` stays as a fallback for callers that only have
+        latency (token fields then stay None).
         """
         self.status = "COMPLETED"
         if reasoning_content is not None:
@@ -92,7 +107,16 @@ class TaskRunStage(AggregateRoot):
         if reflection_round_id is not None:
             self.reflection_round_id = reflection_round_id
         self.finished_at = finished_at
-        self.elapsed_ms = elapsed_ms
+        if usage:
+            self.prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+            self.completion_tokens = int(usage.get("completion_tokens", 0) or 0)
+            self.total_tokens = int(usage.get("total_tokens", 0) or 0)
+            self.cached_tokens = int(usage.get("cached_tokens", 0) or 0)
+            # elapsed_ms rides on the same dict; 0 → None keeps parity with
+            # the UI's ``elapsed_ms > 0`` render guard.
+            self.elapsed_ms = int(usage.get("elapsed_ms", 0) or 0) or None
+        elif elapsed_ms is not None:
+            self.elapsed_ms = elapsed_ms
 
     def fail(self, *, finished_at: datetime | None = None) -> None:
         """Mark the stage FAILED. Best-effort: the actor already raised, so

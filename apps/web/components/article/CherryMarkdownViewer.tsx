@@ -92,7 +92,48 @@ function joinParagraphs(paragraphs: ViewerParagraph[]): string {
         `<a id="paragraph-${p.paragraph_id}" data-paragraph-id="${p.paragraph_id}"></a>\n\n${p.content_md}`,
     )
     .join('\n\n');
-  return injectHeadingAnchors(joined).markdown;
+  return ensureFenceBlankLine(injectHeadingAnchors(joined).markdown);
+}
+
+/**
+ * 给 fenced code block 围栏前补空行（Cherry 兼容兜底）。
+ *
+ * Cherry 的 markdown 引擎对 fenced code block 比 CommonMark 严格：``` / ~~~
+ * 围栏行**前面必须有空行**才会被识别成代码块，否则当成普通文本 —— mermaid
+ * 块就会原样显示成 `graph TD …` 源码（"mermaid 不渲染"的根因）。LLM 逐段
+ * 生成的 content_md 里围栏常紧贴标题或正文（无空行），这里在拼接后兜底给
+ * 每个「开头围栏」前补一个空行。
+ *
+ * 只补开头围栏前；用 fence 状态机跟踪是否已在代码块内，避免给围栏内部的
+ * ``` 行误补空行。闭合围栏后紧跟表格/正文的情况由 Cherry 自行处理（实测
+ * 不影响识别），故不在此处理。
+ */
+function ensureFenceBlankLine(md: string): string {
+  const lines = md.split('\n');
+  const out: string[] = [];
+  let inFence = false;
+  let fenceChar = '';
+  for (const line of lines) {
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(line.trimStart());
+    if (fenceMatch) {
+      const ch = fenceMatch[1][0];
+      if (!inFence) {
+        // 开头围栏：前一行非空 → 插一个空行隔开
+        const last = out.length ? out[out.length - 1] : undefined;
+        if (last !== undefined && last.trim() !== '') {
+          out.push('');
+        }
+        inFence = true;
+        fenceChar = ch;
+      } else if (ch === fenceChar) {
+        // 闭合围栏（同种标记）
+        inFence = false;
+        fenceChar = '';
+      }
+    }
+    out.push(line);
+  }
+  return out.join('\n');
 }
 
 export function CherryMarkdownViewer({ paragraphs, theme = 'default' }: CherryMarkdownViewerProps) {

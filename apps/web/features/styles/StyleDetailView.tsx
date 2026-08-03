@@ -12,15 +12,16 @@ import {
   Space,
   Typography,
 } from 'antd';
-import { useState } from 'react';
 import { useRouter } from 'next/navigation';
+import { useState } from 'react';
 
-import { useStyleDetail, useUpdateStyle } from '../../lib/api/hooks';
+import { CreateStyleVersionModal } from '../../components/style/CreateStyleVersionModal';
 import { OptimizeStyleModal } from '../../components/style/OptimizeStyleModal';
+import { StyleEvolutionHistory } from '../../components/style/StyleEvolutionHistory';
 import { StyleVersionList } from '../../components/style/StyleVersionList';
+import { useStyleDetail, useUpdateStyle } from '../../lib/api/hooks';
 
 const { Title } = Typography;
-const { TextArea } = Input;
 
 interface Props {
   styleId: string;
@@ -53,6 +54,7 @@ export function StyleDetailView({ styleId }: Props) {
   const updateStyle = useUpdateStyle(styleId);
 
   const [optimizeOpen, setOptimizeOpen] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
 
   // The edit form only carries the GROUP name now. Description edits
   // go through the optimize modal / version-list (which create version
@@ -82,12 +84,33 @@ export function StyleDetailView({ styleId }: Props) {
 
   return (
     <div>
-      <Space style={{ marginBottom: 16 }}>
-        <Button onClick={() => router.push('/styles')}>← 返回列表</Button>
-        <Title level={3} style={{ margin: 0 }}>
-          {style.name}
-        </Title>
-      </Space>
+      {/* Header:左侧返回+标题,右侧版本操作区(新建版本 / AI 优化)。
+          两个创作入口集中到右上角,卡片内只留低频的「保存名称」。 */}
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          marginBottom: 16,
+          gap: 12,
+          flexWrap: 'wrap',
+        }}
+      >
+        <Space>
+          <Button onClick={() => router.push('/styles')}>← 返回列表</Button>
+          <Title level={3} style={{ margin: 0 }}>
+            {style.name}
+          </Title>
+        </Space>
+        <Space>
+          {/* 手动新建版本:以当前首选版本为基地预填,人手撰写文风(source=MANUAL)。 */}
+          <Button onClick={() => setCreateOpen(true)}>新建版本</Button>
+          {/* AI 优化是创作动作(每次调风格都走它),设为主按钮。 */}
+          <Button type="primary" onClick={() => setOptimizeOpen(true)}>
+            AI 优化
+          </Button>
+        </Space>
+      </div>
 
       <Card style={{ marginBottom: 16 }}>
         <Descriptions size="small" column={2} style={{ marginBottom: 16 }}>
@@ -144,21 +167,30 @@ export function StyleDetailView({ styleId }: Props) {
             <Input />
           </Form.Item>
           <Form.Item>
-            {/* AI 优化是创作动作,通常点得更多(每次调整风格都走它),
-                设为主按钮;保存名称是低频 metadata 改动,降为 default。 */}
-            <Space>
-              <Button onClick={() => setOptimizeOpen(true)} type="primary">
-                AI 优化
-              </Button>
-              <Button htmlType="submit" loading={updateStyle.isPending}>
-                保存名称
-              </Button>
-            </Space>
+            {/* 创作入口(新建版本 / AI 优化)已上移到 header 右上角;
+                卡片内只留低频的「保存名称」metadata 改动。 */}
+            <Button htmlType="submit" loading={updateStyle.isPending}>
+              保存名称
+            </Button>
           </Form.Item>
         </Form>
       </Card>
 
+      {/* The "进化建议（待裁决）" review queue moved to the article-task
+          detail page's right column (below ReviewPanel) so verdicts sit
+          next to the source rework they came from. History stays here
+          because it's style-scoped, not task-scoped. */}
+      <StyleEvolutionHistory styleId={styleId} />
+
       <StyleVersionList styleId={styleId} currentVersionId={style.current_version_id} />
+
+      <CreateStyleVersionModal
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        styleId={styleId}
+        styleName={style.name}
+        baseDescription={currentVersion?.description}
+      />
 
       <OptimizeStyleModal
         open={optimizeOpen}

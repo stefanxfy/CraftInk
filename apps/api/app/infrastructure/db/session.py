@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -15,34 +14,14 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
 
+from app.core.runtime import is_celery_worker
 from app.core.settings import get_settings
 
 logger = logging.getLogger(__name__)
 
-# Set by the Celery ``worker_process_init`` signal handler so the very first
-# ``get_engine()`` call inside a worker forks onto a NullPool. Without this,
-# a connection cached in the pool keeps a Future bound to a closed event
-# loop and SQLAlchemy's pre-ping raises "attached to a different loop".
-_CELERY_WORKER_ENV = "CRAFTINK_CELERY_WORKER"
-
 _engine: AsyncEngine | None = None
 _session_factory: async_sessionmaker[AsyncSession] | None = None
 _sync_session_factory: sessionmaker | None = None
-
-
-def is_celery_worker() -> bool:
-    """True when the calling process is a Celery worker child.
-
-    Detection is via env var set by ``celery_signals._on_worker_process_init``
-    (runs only in worker children after fork, before any task). Falls back
-    to argv sniffing for ad-hoc ``celery worker`` invocations where the
-    signal module hasn't been imported yet (defensive — should not happen
-    in production because ``celery_app.conf.include`` forces the import).
-    """
-    if os.environ.get(_CELERY_WORKER_ENV) == "1":
-        return True
-    argv = " ".join(__import__("sys").argv).lower()
-    return "celery" in argv and "worker" in argv
 
 
 def get_engine() -> AsyncEngine:

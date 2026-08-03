@@ -19,6 +19,7 @@ from typing import Any
 
 from app.domain.shared.errors import ValidationError
 from app.infrastructure.langgraph.nodes._actor import invoke_structured, reasoning_from, usage_from
+from app.infrastructure.langgraph.nodes._messages_prune import prune_old_article_bodies
 from app.infrastructure.langgraph.nodes._persist import persist_article_version
 from app.infrastructure.langgraph.nodes._react_paragraphs import react_generate_paragraphs
 from app.infrastructure.langgraph.nodes._state import (
@@ -47,6 +48,7 @@ async def rewrite(state: dict[str, Any], *, ctx: NodeContext) -> dict[str, Any]:
     task_id: uuid.UUID = state[K_TASK_ID]
     round_index = int(state.get(K_ROUND_INDEX, 1))
     messages = list(state.get(K_MESSAGES) or [])
+    messages = prune_old_article_bodies(messages)
 
     # stage_key/round_index use the round_index BEFORE the +1 bump below, so
     # the REWRITE stage aligns with its sibling REFLECT_{round_index} in the
@@ -129,7 +131,7 @@ async def rewrite(state: dict[str, Any], *, ctx: NodeContext) -> dict[str, Any]:
             "version_index": version.version_index,
         },
         article_version_id=version.id,
-        elapsed_ms=(usage or {}).get("elapsed_ms") if usage else None,
+        usage=usage,
     )
 
     partial: dict[str, Any] = {

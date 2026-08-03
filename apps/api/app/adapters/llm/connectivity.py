@@ -35,7 +35,7 @@ import openai
 from app.adapters.llm.error_translate import ProviderError, translate_llm_error
 from app.adapters.llm.factory import LlmProviderFactory
 from app.domain.llm.provider_config import LlmProviderConfig
-from app.domain.shared.errors import SecurityError
+from app.domain.shared.errors import SecurityError, ValidationError
 from app.infrastructure.security.url_guard import UrlSafetyGuard
 
 logger = logging.getLogger(__name__)
@@ -96,7 +96,7 @@ class ConnectivityTester:
                 config,
                 skip_http_log=True,
             )
-        except (ValueError, SecurityError) as exc:
+        except (ValueError, SecurityError, ValidationError) as exc:
             return ConnectivityResult(
                 ok=False,
                 code="URL_NOT_ALLOWED" if isinstance(exc, SecurityError) else "BAD_CONFIG",
@@ -113,13 +113,13 @@ class ConnectivityTester:
             try:
                 await asyncio.wait_for(
                     ping.ainvoke([HumanMessage(content="ping")]),
-                    timeout=max(1, config.timeout_seconds),
+                    timeout=max(1, config.text_settings()["timeout_seconds"]),
                 )
             except asyncio.TimeoutError:
                 return ConnectivityResult(
                     ok=False,
                     code="TIMEOUT",
-                    message=f"ping exceeded {config.timeout_seconds}s",
+                    message=f"ping exceeded {config.text_settings()['timeout_seconds']}s",
                     elapsed_ms=int((time.perf_counter() - t0) * 1000),
                 )
         except ProviderError as exc:

@@ -51,6 +51,17 @@ class ValidationErrorHandler:
     ) -> JSONResponse:
         if isinstance(exc, RequestValidationError):
             errors = exc.errors()
+            # ``errors()`` may carry the raw body as ``input`` (bytes when the
+            # client omits Content-Type: application/json, so FastAPI can't
+            # parse it as JSON). bytes aren't JSON serializable — decode them
+            # so the real 422 surfaces instead of a TypeError→500 masking it.
+            for e in errors:
+                inp = e.get("input")
+                if isinstance(inp, (bytes, bytearray)):
+                    try:
+                        e["input"] = inp.decode("utf-8")
+                    except UnicodeDecodeError:
+                        e["input"] = str(inp)
             return JSONResponse(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 content={

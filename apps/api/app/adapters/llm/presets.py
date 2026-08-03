@@ -63,3 +63,52 @@ PRESETS: dict[str, ProviderPreset] = {
     MINIMAX_PRESET.preset_key: MINIMAX_PRESET,
     GLM_PRESET.preset_key: GLM_PRESET,
 }
+
+
+def thinking_override_payload(
+    enable_thinking: bool | None, preset_key: str | None
+) -> Optional[dict]:
+    """Pure helper: build the per-call ``extra_body["thinking"]`` payload.
+
+    Mirrors the invocation-time ``bind(extra_body=...)`` logic in
+    :func:`apps.api.app.application.commands.extract_style._invoke_llm`
+    and :func:`apps.api.app.application.commands.optimize_style.handle`
+    so diagnose-style can reuse the same per-call override semantics
+    without each handler having to bind the chain itself. Returns
+    ``None`` when there is no override to apply — the chat model's
+    construction-time ``thinking`` payload (baked from
+    ``LlmProviderConfig.thinking_enabled`` via
+    ``LlmProviderFactory.build_chat_model``) then stays in effect.
+
+    Tri-state contract:
+      - ``False`` → ``{"type": "disabled"}`` (universal off; preset_key
+                   ignored).
+      - ``True``  → look up the vendor via ``PRESETS``:
+            * known preset with ``thinking_mode_for`` →
+              ``preset.thinking_mode_for(True)`` (may itself return
+              ``None`` if the vendor's mapper chooses to ignore the
+              on-state).
+            * unknown / CUSTOM / unset preset_key →
+              ``{"type": "enabled"}`` fallback (preserves the
+              historical extract/optimize default for callers that
+              never pass ``preset_key``).
+      - ``None``  → ``None`` (no override; default stands).
+
+    The caller is responsible for placing the returned dict under
+    ``extra_body["thinking"]`` when non-None; never call this with
+    side effects — it is a pure function for reuse across handlers
+    and tests.
+    """
+    if enable_thinking is False:
+        return {"type": "disabled"}
+    if enable_thinking is True:
+        preset = PRESETS.get(preset_key or "")
+        if preset is not None and preset.thinking_mode_for is not None:
+            payload = preset.thinking_mode_for(True)
+            return payload if payload is not None else None
+        # No preset (CUSTOM / unset) or no mapper — degrade to the
+        # historical GLM on-mode payload so existing callers that
+        # don't pass ``preset_key`` keep working.
+        return {"type": "enabled"}
+    # enable_thinking is None → no override.
+    return None

@@ -66,6 +66,13 @@ class Settings(BaseSettings):
     # exception path (encode/starlette#1175), which makes every backend 500
     # surface in the browser as a misleading CORS error.
     cors_origins: str = "http://localhost:3000"
+    # Public base URL the *browser* uses to reach this API. Used by renderers
+    # (publish preview, future share links) when they embed absolute URLs in
+    # HTML — those URLs must resolve against the API origin, not the frontend
+    # origin, otherwise the browser will hit the frontend's host and 404
+    # (Next dev server has no /v1 rewrite). Env: PUBLIC_API_BASE_URL. Dev
+    # default ``http://localhost:8000`` matches the local API port.
+    public_api_base_url: str = "http://localhost:8000"
 
     # ---- Observability (T158) ----
     # When ``sentry_dsn`` is empty, ``init_sentry`` is a no-op so dev /

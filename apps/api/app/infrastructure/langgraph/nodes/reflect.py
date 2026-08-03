@@ -25,6 +25,7 @@ from typing import Any
 
 from app.domain.task.reflection import ReflectionRound
 from app.infrastructure.langgraph.nodes._actor import invoke_structured, reasoning_from, usage_from
+from app.infrastructure.langgraph.nodes._messages_prune import prune_old_article_bodies
 from app.infrastructure.langgraph.nodes._state import (
     K_CONSECUTIVE_FAILURES,
     K_CURRENT_ARTICLE_VERSION_ID,
@@ -65,6 +66,7 @@ async def reflect(state: dict[str, Any], *, ctx: NodeContext) -> dict[str, Any]:
     article_version_id = state.get(K_CURRENT_ARTICLE_VERSION_ID)
     round_index = int(state.get(K_ROUND_INDEX, 1))
     messages = list(state.get(K_MESSAGES) or [])
+    messages = prune_old_article_bodies(messages)
 
     stage = await start_stage(
         ctx,
@@ -139,7 +141,7 @@ async def reflect(state: dict[str, Any], *, ctx: NodeContext) -> dict[str, Any]:
             "reflection_summary": round_obj.reflection_summary,
         },
         reflection_round_id=round_obj.id,
-        elapsed_ms=(usage or {}).get("elapsed_ms") if usage else None,
+        usage=usage,
     )
 
     # Consecutive-failure counter (FR-012: 2 → FAILED).

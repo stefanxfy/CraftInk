@@ -164,16 +164,29 @@ def _on_worker_process_init(**kwargs) -> None:
        while registering signals). The child must not reuse those
        sockets — they live in a different process address space now.
     """
+    from app.core.runtime import _CELERY_WORKER_ENV
     import os
 
-    os.environ["CRAFTINK_CELERY_WORKER"] = "1"
+    os.environ[_CELERY_WORKER_ENV] = "1"
     try:
         from app.infrastructure.db.session import dispose_engine_sync
 
         dispose_engine_sync()
     except Exception:  # noqa: BLE001 — bootstrap must never crash the worker
         logger.exception("worker_process_init: dispose_engine_sync failed")
-    logger.info("worker_process_init: Celery worker flag set, engine disposed")
+    # Mirror the DB disposal for the redis singleton: a client the parent
+    # process may have opened (e.g. a health probe) is bound to a loop that
+    # doesn't exist in this child. We can't ``await aclose()`` post-fork (no
+    # running loop), so just drop the reference — ``get_redis()`` builds a
+    # fresh, current-loop-bound client on first use (worker mode = per-call
+    # new). Belt-and-braces: worker mode never reads ``_CLIENT`` anyway.
+    try:
+        from app.infrastructure.redis import client as _redis_client_mod
+
+        _redis_client_mod._CLIENT = None
+    except Exception:  # noqa: BLE001
+        logger.exception("worker_process_init: redis _CLIENT reset failed")
+    logger.info("worker_process_init: worker flag set, db engine + redis client disposed")
 
 
 __all__ = ["set_recorder_factory"]

@@ -122,3 +122,44 @@ async def test_update_running_to_completed_preserves_cot(session):
 async def test_get_by_key_miss_returns_none(session):
     repo = TaskRunStageRepositoryImpl(session)
     assert await repo.get_by_key(uuid.uuid4(), "DRAFT") is None
+
+
+@pytest.mark.asyncio
+async def test_complete_usage_persists_token_columns(session):
+    """complete(usage=...) writes the four token columns + elapsed_ms so
+    the stage timeline can render token consumption (输入/输出/合计/缓存).
+    Round-trips through add → update → get_by_key (stage_from_orm maps
+    them back)."""
+    repo = TaskRunStageRepositoryImpl(session)
+    stage = TaskRunStage(
+        run_id=uuid.uuid4(),
+        task_id=uuid.uuid4(),
+        stage_key="DRAFT",
+        stage_type="DRAFT",
+        status="RUNNING",
+        started_at=_now(),
+    )
+    await repo.add(stage)
+    await session.commit()
+
+    stage.complete(
+        result_summary={"version_index": 1},
+        usage={
+            "prompt_tokens": 1234,
+            "completion_tokens": 821,
+            "total_tokens": 2055,
+            "cached_tokens": 617,
+            "elapsed_ms": 12300,
+        },
+    )
+    await repo.update(stage)
+    await session.commit()
+
+    fetched = await repo.get_by_key(stage.run_id, stage.stage_key)
+    assert fetched is not None
+    assert fetched.status == "COMPLETED"
+    assert fetched.prompt_tokens == 1234
+    assert fetched.completion_tokens == 821
+    assert fetched.total_tokens == 2055
+    assert fetched.cached_tokens == 617
+    assert fetched.elapsed_ms == 12300

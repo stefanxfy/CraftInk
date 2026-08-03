@@ -583,6 +583,10 @@ class TaskRunStageRepositoryImpl:
             started_at=stage.started_at,
             finished_at=stage.finished_at,
             elapsed_ms=stage.elapsed_ms,
+            prompt_tokens=stage.prompt_tokens,
+            completion_tokens=stage.completion_tokens,
+            total_tokens=stage.total_tokens,
+            cached_tokens=stage.cached_tokens,
         )
         self._session.add(orm)
         await self._session.flush()
@@ -638,4 +642,8 @@ class TaskRunStageRepositoryImpl:
         row.started_at = stage.started_at
         row.finished_at = stage.finished_at
         row.elapsed_ms = stage.elapsed_ms
+        row.prompt_tokens = stage.prompt_tokens
+        row.completion_tokens = stage.completion_tokens
+        row.total_tokens = stage.total_tokens
+        row.cached_tokens = stage.cached_tokens
         await self._session.flush()

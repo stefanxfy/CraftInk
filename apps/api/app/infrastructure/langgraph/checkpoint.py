@@ -32,6 +32,16 @@ logger = logging.getLogger(__name__)
 
 _setup_lock = threading.Lock()
 _setup_done = False
+# NOTE: this is a module-level ``asyncio.Lock`` — the same cross-loop pattern
+# that bit the redis client (``Event loop is closed`` in celery workers, where
+# each task runs in a throwaway ``asyncio.run`` loop). It is safe HERE because
+# ``_setup_done`` above guarantees ``setup()`` runs at most once per process:
+# the first task acquires it on that task's loop, ``_setup_done`` then flips
+# True, and every later task skips the ``async with _async_setup_lock`` block
+# entirely — so the lock is never reused across a second loop. Celery prefork
+# children are also serial. The lock only has to guard concurrent setup under
+# the web process's multi-thread test harness. If ``_setup_done`` ever becomes
+# reset-able, this turns into a latent cross-loop bug — revisit then.
 _async_setup_lock = asyncio.Lock()
 
 

@@ -15,6 +15,15 @@ def create_celery() -> Celery:
         include=[
             "app.worker.tasks.run_task",
             "app.worker.tasks.import_material",
+            # Self-evolving style: diagnose_style_run must be imported on worker
+            # boot or the broker delivers it as an "unregistered task" and
+            # discards it. The fan-out tests stub send_task, so they cannot
+            # catch a missing include entry — it ships silently.
+            "app.worker.tasks.diagnose_style",
+            # 发布到平台 (微信): render/beautify/publish 三个 task 必须 worker boot
+            # 时 import, 否则 broker 当 "unregistered task" 丢弃。同 diagnose_style
+            # 陷阱 —— send_task 在单测被 stub, 掩盖 missing include (ships silently)。
+            "app.worker.tasks.publish",
             # Importing the signals module registers the task_postrun +
             # task_failure handlers via @celery_app.signal.connect. Without
             # this entry the worker boots but no usage capture happens.
