@@ -24,6 +24,9 @@ export type MaterialStatus = 'IMPORTING' | 'READY' | 'FAILED' | 'ARCHIVED';
 
 export type LlmPresetKey = 'MINIMAX' | 'GLM' | 'CUSTOM';
 
+/** Four model modalities. One LlmProviderConfig = one modality (migration 0023). */
+export type LlmModality = 'TEXT' | 'IMAGE' | 'VIDEO' | 'AUDIO';
+
 export interface PagedResult<T> {
   data: T[];
   meta?: { total: number; page: number; page_size: number };
@@ -394,11 +397,15 @@ export interface LlmProviderDto {
   id: string;
   display_name: string;
   preset_key?: LlmPresetKey | null;
+  modality: LlmModality;
   base_url: string;
+  /** Default model (the one chat / image generation invokes). */
   model_name: string;
-  temperature: number;
-  max_tokens: number;
-  timeout_seconds: number;
+  /** Same-modality model names. */
+  models: string[];
+  /** Modality-specific config (TEXT: temperature/max_tokens/thinking_enabled/
+   *  timeout_seconds; IMAGE: aspect_ratio/response_format/n). */
+  settings: Record<string, unknown>;
   allow_private_network: boolean;
   is_active: boolean;
   last_connected_at?: string | null;
@@ -408,12 +415,15 @@ export interface LlmProviderDto {
 export interface CreateLlmProviderInput {
   display_name: string;
   preset_key?: LlmPresetKey;
+  modality: LlmModality;
   base_url: string;
   api_key: string;
+  /** Default model. */
   model_name: string;
-  temperature?: number;
-  max_tokens?: number;
-  timeout_seconds?: number;
+  /** Same-modality model names. */
+  models: string[];
+  /** Modality-specific config JSON. */
+  settings: Record<string, unknown>;
   allow_private_network?: boolean;
 }
 
@@ -425,10 +435,40 @@ export interface UpdateLlmProviderInput {
   base_url?: string;
   api_key?: string;
   model_name?: string;
-  temperature?: number;
-  max_tokens?: number;
-  timeout_seconds?: number;
+  models?: string[];
+  settings?: Record<string, unknown>;
   allow_private_network?: boolean;
+  is_active?: boolean;
+}
+
+// ---------- Image styles ----------
+
+export type ImageStylePurpose = 'COVER' | 'BODY' | 'GENERAL';
+
+export interface ImageStyleDto {
+  id: string;
+  name: string;
+  purpose: ImageStylePurpose;
+  prompt: string;
+  aspect_ratio?: string | null;
+  is_active: boolean;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface CreateImageStyleInput {
+  name: string;
+  purpose: ImageStylePurpose;
+  prompt: string;
+  aspect_ratio?: string | null;
+  is_active?: boolean;
+}
+
+export interface UpdateImageStyleInput {
+  name?: string;
+  purpose?: ImageStylePurpose;
+  prompt?: string;
+  aspect_ratio?: string | null;
   is_active?: boolean;
 }
 

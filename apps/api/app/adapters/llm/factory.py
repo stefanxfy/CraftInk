@@ -17,7 +17,7 @@ from sqlalchemy import select
 
 from app.adapters.llm.presets import PRESETS
 from app.domain.llm.provider_config import LlmProviderConfig
-from app.domain.shared.errors import NotFoundError
+from app.domain.shared.errors import NotFoundError, ValidationError
 from app.infrastructure.db.models import LlmProviderConfigORM
 from app.infrastructure.security.api_key_cipher import ApiKeyCipher
 from app.observability.llm_http_logger import get_instrumented_async_client
@@ -70,6 +70,24 @@ def build_chat_model(
     ``SecurityError`` on a bad ciphertext propagates to the caller; we do NOT
     fall back silently.
     """
+    # Only a TEXT-modality config can serve the chat path. Fail fast with a
+    # clear error for image/video/audio configs instead of handing ChatOpenAI
+    # a wrong model. chat params (temperature/max_tokens/thinking/timeout) now
+    # live in config.text_settings() (migration 0023 — 一模态一配置).
+    if config.modality != "TEXT":
+        raise ValidationError(
+            f"build_chat_model requires a TEXT-modality config (got {config.modality})",
+            details={"display_name": config.display_name},
+        )
+    if not config.model_name:
+        raise ValidationError(
+            "no default model_name configured for this TEXT provider; "
+            "add one in Settings → LLM Providers",
+            details={"display_name": config.display_name},
+        )
+    ts = config.text_settings()
+    text_model = config.model_name
+
     api_key = (cipher or ApiKeyCipher()).decrypt(config.api_key_ciphertext)
     base_url = config.base_url
     preset = PRESETS.get(config.preset_key) if config.preset_key else None
@@ -79,7 +97,7 @@ def build_chat_model(
         logger.info(
             "creating chat model for preset=%s model=%s",
             preset.preset_key,
-            config.model_name,
+            text_model,
         )
 
     extra_body: dict[str, Any] = {}
@@ -88,7 +106,7 @@ def build_chat_model(
         # Returns ``None`` when the preset doesn't support a CoT toggle,
         # in which case we simply omit the field rather than crashing the
         # admin's whole request because their preset is wrong.
-        thinking_payload = preset.thinking_mode_for(bool(config.thinking_enabled))
+        thinking_payload = preset.thinking_mode_for(bool(ts["thinking_enabled"]))
         if thinking_payload is not None:
             extra_body["thinking"] = thinking_payload
 
@@ -102,16 +120,16 @@ def build_chat_model(
     http_async_client: Any | None = None
     if not skip_http_log:
         http_async_client = get_instrumented_async_client(
-            timeout=float(config.timeout_seconds),
+            timeout=float(ts["timeout_seconds"]),
         )
 
     return ChatOpenAI(
-        model=config.model_name,
+        model=text_model,
         base_url=base_url,
         api_key=api_key,
-        temperature=config.temperature,
-        max_tokens=config.max_tokens,
-        request_timeout=config.timeout_seconds,
+        temperature=ts["temperature"],
+        max_tokens=ts["max_tokens"],
+        request_timeout=ts["timeout_seconds"],
         max_retries=max_retries,
         # Thinking goes via OpenAI's official ``extra_body`` extension
         # channel — NOT ``model_kwargs`` (that would be rejected as an
@@ -147,35 +165,36 @@ class LlmProviderFactory:
             skip_http_log=skip_http_log,
         )
 
-    async def get_default_config(self, session) -> LlmProviderConfig:
-        """Resolve the default LlmProviderConfig (first active by created_at)."""
+    async def get_default_config(self, session, *, modality: str = "TEXT") -> LlmProviderConfig:
+        """Resolve the default LlmProviderConfig for a modality (first active by created_at)."""
         row = (
             await session.execute(
                 select(LlmProviderConfigORM)
                 .where(LlmProviderConfigORM.is_active == True)  # noqa: E712
+                .where(LlmProviderConfigORM.modality == modality)
                 .order_by(LlmProviderConfigORM.created_at.asc())
                 .limit(1)
             )
         ).scalar_one_or_none()
         if row is None:
             raise NotFoundError(
-                "no active LLM provider configured; add one in Settings → LLM Providers",
-                details={"hint": "POST /v1/llm-providers"},
+                f"no active {modality} LLM provider configured; "
+                "add one in Settings → LLM Providers",
+                details={"hint": "POST /v1/llm-providers", "modality": modality},
             )
         return LlmProviderConfig(
             id=row.id,
             display_name=row.display_name,
             preset_key=row.preset_key,
+            modality=row.modality,
             base_url=row.base_url,
             api_key_ciphertext=row.api_key_ciphertext,
             model_name=row.model_name,
-            temperature=row.temperature,
-            max_tokens=row.max_tokens,
-            timeout_seconds=row.timeout_seconds,
+            models=list(row.models or []),
+            settings=dict(row.settings or {}),
             allow_private_network=row.allow_private_network,
-            thinking_enabled=row.thinking_enabled,
             is_active=row.is_active,
-            last_connected_at=row.last_connected_at,
+            last_connected_at=row.last_connected_at.isoformat() if row.last_connected_at else None,
             created_at=row.created_at,
         )
 

@@ -7,6 +7,8 @@ from app.adapters.http.routes.evolution import router as evolution_router
 from app.adapters.http.routes.articles import router as article_router
 from app.adapters.http.routes.auth import router as auth_router
 from app.adapters.http.routes.events import router as events_router
+from app.adapters.http.routes.images import router as images_router
+from app.adapters.http.routes.image_styles import router as image_styles_router
 from app.adapters.http.routes.knowledge import router as knowledge_router
 from app.adapters.http.routes.llm_providers import router as llm_router
 from app.adapters.http.routes.platform_credentials import router as platform_credentials_router
@@ -41,4 +43,6 @@ def build_api_router() -> APIRouter:
     router.include_router(publish_router, tags=["publish"])
     router.include_router(prompts_router, prefix="/prompts", tags=["prompts"])
     router.include_router(events_router, tags=["events"])
+    router.include_router(images_router, prefix="/images", tags=["images"])
+    router.include_router(image_styles_router, prefix="/image-styles", tags=["image-styles"])
     return router

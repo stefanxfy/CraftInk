@@ -11,6 +11,7 @@ const SECTIONS = [
   { key: 'storage', label: '对象存储', href: '/settings/storage', desc: 'MinIO / S3 兼容存储 (Phase 10)。' },
   { key: 'security', label: 'API Key 加解密', href: '/settings/security', desc: 'AES-GCM KEK 轮转 (Phase 8)。' },
   { key: 'platform-accounts', label: '平台账号', href: '/settings/platform-accounts', desc: '微信公众号 AppID / AppSecret, 加密存储。' },
+  { key: 'image-styles', label: '文生图风格', href: '/settings/image-styles', desc: '文生图提示词模板(封面图/正文图),完整 prompt 复用。' },
 ];
 
 export function SettingsView() {

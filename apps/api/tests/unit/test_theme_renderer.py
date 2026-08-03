@@ -5,6 +5,7 @@ theme_renderer 此前零测试覆盖 — 本文件聚焦新增的语法高亮, �
 """
 from __future__ import annotations
 
+import pytest
 from bs4 import BeautifulSoup
 
 from app.adapters.publishing.render.theme_renderer import (
@@ -138,3 +139,84 @@ def test_bar_no_divider_and_unified_white_background():
     assert "background:#ffffff" in bar.get("style", "")  # 白底
     pre = soup.find("pre")
     assert "background:#ffffff" in pre.get("style", "")  # pre 也白底 → 统一
+
+
+# ---- 微信合规守门 (validator 接 render + validate_theme_styles) ----
+
+
+def test_validate_theme_styles_moyu_green_is_clean():
+    """moyu-green 全套 STYLES 通过主题级校验 (无文本标签盒模型坑)."""
+    from app.adapters.publishing.render.themes.moyu_green import STYLES
+    from app.adapters.publishing.render.validators import validate_theme_styles
+
+    assert validate_theme_styles(STYLES) == []
+
+
+def test_validate_theme_styles_rejects_width_on_text_tag():
+    from app.adapters.publishing.render.validators import validate_theme_styles
+
+    errors = validate_theme_styles({"p": "width:50%;color:red;"})
+    assert errors and any("width" in e for e in errors)
+
+
+def test_validate_theme_styles_allows_width_on_block_tags():
+    """img/table/th/td/hr 允许 width (块级/replaced, 非坑 ①)."""
+    from app.adapters.publishing.render.validators import validate_theme_styles
+
+    assert validate_theme_styles(
+        {"table": "width:100%;", "img": "max-width:100%;", "th": "width:30%;"}
+    ) == []
+
+
+def test_validate_theme_styles_rejects_inline_block_on_span():
+    from app.adapters.publishing.render.validators import validate_theme_styles
+
+    errors = validate_theme_styles({"span": "display:inline-block;"})
+    assert errors and any("inline-block" in e for e in errors)
+
+
+def test_validate_gzh_html_catches_display_inline_block():
+    from app.adapters.publishing.render.validators import validate_gzh_html
+
+    errors, _ = validate_gzh_html('<span style="display:inline-block">x</span>')
+    assert errors  # FORBIDDEN 命中
+
+
+def test_render_raises_when_theme_has_forbidden_css(monkeypatch):
+    """render 接 validator 硬守门: 主题 STYLES 含文本标签 width → render raise."""
+    import app.adapters.publishing.render.theme_renderer as mod
+
+    bad_p = mod._THEMES["moyu-green"]["styles"]["p"] + "width:50%;"
+    monkeypatch.setitem(mod._THEMES["moyu-green"]["styles"], "p", bad_p)
+
+    with pytest.raises(ValueError, match="微信 HTML 合规"):
+        mod.render_markdown_to_wechat_html("段落\n")
+
+
+def test_render_full_md_does_not_raise_for_moyu_green():
+    """moyu-green 渲染含全部元素的 MD 不 raise (合规主题通过守门)."""
+    from app.adapters.publishing.render.theme_renderer import render_markdown_to_wechat_html
+
+    md = (
+        "# 标题\n\n段落\n\n> 引用\n\n- 列表\n\n"
+        "| a | b |\n| - | - |\n| 1 | 2 |\n\n`code`\n\n"
+        "```python\nx = 1\n```\n"
+    )
+    html = render_markdown_to_wechat_html(md)
+    assert "<section" in html  # 代码块 wrapper
+
+
+def test_validate_theme_styles_line_height_not_flagged():
+    """line-height / max-width 不是 height / width (lookbehind 排除连字符前缀)。
+
+    回归守护: 曾因 ``height\\s*:`` 正则误匹配 ``line-height:`` 子串, 把 moyu-green
+    全部文本标签判违规 → render 必 raise。lookbehind ``(?<![-\\w])`` 修复后须保持。
+    """
+    from app.adapters.publishing.render.validators import validate_theme_styles
+
+    assert validate_theme_styles(
+        {"p": "line-height:1.8;", "h1": "line-height:1.4;color:#111;"}
+    ) == []
+    # 而真正的独立 height 仍要拦
+    errors = validate_theme_styles({"p": "height:50px;"})
+    assert errors and any("height" in e for e in errors)

@@ -199,6 +199,41 @@ adapters/publishing/render/
 
 新增 `PlatformCredentialORM`（§5.2）：`app_id`（明文）+ `app_secret_ciphertext`（`ApiKeyCipher.encrypt`）。**零新建加密**，完全沿用 LLM/websearch 凭据模式。
 
+### 4.6 微信 draft/add HTML 过滤规则（渲染器硬约束）
+
+`theme_renderer` 产出的 HTML 必须符合微信 `draft/add` 的白名单，否则标签/属性被剥、样式失效、布局塌缩。规则分四类（实测 + 官方插件规范）：
+
+**① 被过滤 / 失效的写法**
+
+| 类别 | 规则 |
+|---|---|
+| 标签 | `<script>` `<style>` `<link>` `<meta>` 直接剥；`<form>` `<input>` `<iframe>` `<video>` `<object>` `<embed>` 等不在白名单的全过滤 |
+| 属性 | `class`、`id` **全剥**（`_strip_unsafe` 发布前主动剥，保证预览≈发布）；事件属性（`onclick` 等）、`data-*` 大多被清 |
+| CSS | `<style>` 块、外部 CSS、`@import` 全失效；**伪元素 `::before`/`::after` 不渲染** |
+| 图片 | 外链图不显示，必须 `mmbiz.qpic.cn`（上传素材后替换，见 §4.4 图片迁移） |
+
+**② 唯一可靠样式：内联 `style`**
+
+所有样式必须 `style="..."` 内联。但 `style` 里**也有白名单**——某些 CSS 属性在特定标签上会被丢（见下方实测坑）。可靠的有 `color` / `font-size` / `margin` / `padding` / `background` / `border` / `text-align` / `line-height` 等。
+
+**③ craftInk 实测踩过的坑（theme_renderer 已规避）**
+
+通用文档通常不写，这些是发布到草稿箱实测发现的：
+
+1. **`<span>` + `width/height/display:inline-block/background` → 圆点塌缩消失**。旧 macOS 三圆点用空 `<span>` 靠盒模型渲染色块，微信过滤了 `width/height/display`，span 变无尺寸 → 发布后不可见。**改用 Unicode `●` 字符 + `color`**（`color` 内联稳定，代码高亮就靠它）。见 [theme_renderer.py `_MAC_DOT`](../apps/api/app/adapters/publishing/render/theme_renderer.py)。
+2. **`<pre>` 内连续空白 / 裸 `\n` 被折叠**。微信端 `<pre>` 不保留软换行，**只识别 `<br/>`** → 代码全挤一行。`_code_newlines_to_br` 把 `\n` 转 `<br/>`。
+3. **伪元素 `::before`/`::after` 不渲染** → 三圆点、装饰线必须**实体化**成 `<span>`/`<section>`（不能用 CSS 伪元素画）。
+4. **语法高亮不能用 Pygments 默认输出**（`<span class="k">` + 外部 CSS）→ 必须 `lex` 拿 token 流后**全内联** `<span style="color:...">`。
+5. **嵌套列表拍平**（参考 wenyan-core）：公众号对深层嵌套 `<ul>`/`<ol>` 渲染不稳，必要时拍平。
+
+**④ 支持的核心标签白名单**
+
+`section` `div` `p` `span` `strong` `em` `br` `img` `a` `h1-h6` `blockquote` `ul`/`ol`/`li` `pre`/`code` `table`/`thead`/`tbody`/`tr`/`th`/`td` `hr`。摸鱼绿主题只用这批。
+
+**判断准则**：微信只认「白名单标签 + 内联 `style` 里的白名单 CSS 属性」。能用文字字符（`●`）就不用盒模型，能用内联 `color/font-size/margin/padding` 就不碰 `width/height/display`。
+
+**来源**：[微信官方 draft/add](https://developers.weixin.qq.com/doc/subscription/api/draftbox/draftmanage/api_draft_add.html)、[官方编辑器插件规范（CSS/HTML 白名单）](https://developers.weixin.qq.com/doc/subscription/guide/product/plugin_spec.html)、[图文 HTML/CSS 支持概览](https://www.axtonliu.ai/newsletters/ai-2/posts/wechat-article-html-css-support)。
+
 ---
 
 ## 5. 数据模型
@@ -310,7 +345,7 @@ craftInk 实时是 **WebSocket 为主 + 轮询兜底**（非纯轮询——核�
 3. **IP 白名单**：用户本机公网 IP 需加到公众号后台，否则换 token 报 40164（UI 引导）。
 4. 草稿边界：止于 `draft/add`，不群发。
 5. mmdc 依赖：用户本机装 mmdc+Chromium+中文字体；不可用时降级（保留源码+提示）。
-6. 渲染正确性：API 路径需剥 `<style>`/内联化/伪元素实体化（参考 wenyan-core）；不需 `<span leaf>`。
+6. 渲染正确性：API 路径需剥 `<style>`/内联化/伪元素实体化（参考 wenyan-core）；不需 `<span leaf>`。**完整微信 draft/add 过滤规则见 §4.6**。
 7. **审核终态**：发布是独立 PublishJob，不接生成 run（task 已 COMPLETED）。
 
 ---

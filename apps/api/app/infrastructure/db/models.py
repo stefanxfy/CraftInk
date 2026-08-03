@@ -303,18 +303,35 @@ class LlmProviderConfigORM(SQLModel, table=True):
             nullable=True,
         ),
     )
+    modality: str = Field(
+        default="TEXT",  # TEXT / IMAGE / VIDEO / AUDIO — 一模态一配置
+        sa_column=Column(String(16), nullable=False, default="TEXT"),
+    )
     base_url: str = Field(sa_column=Column(String(512), nullable=False))
     api_key_ciphertext: str = Field(sa_column=Column(Text, nullable=False))
     model_name: str = Field(sa_column=Column(String(120), nullable=False))
-    temperature: float = Field(default=0.7, sa_column=Column(Integer, nullable=False))  # storage in ‰
-    max_tokens: int = Field(default=2048, sa_column=Column(Integer, nullable=False))
-    timeout_seconds: int = Field(default=60, sa_column=Column(Integer, nullable=False))
+    # Same-modality model names this config serves (e.g. ["image-01"]).
+    # ``model_name`` above is the default. See migration 0023 (一模态一配置).
+    models: list = Field(
+        default_factory=list,
+        sa_column=Column(
+            JSON().with_variant(JSONB(), "postgresql"),
+            nullable=False,
+            default=list,
+        ),
+    )
+    # Modality-specific config JSON. TEXT: {temperature, max_tokens,
+    # thinking_enabled, timeout_seconds}; IMAGE: {aspect_ratio, response_format,
+    # n}; VIDEO/AUDIO: {}. See migration 0023.
+    settings: dict = Field(
+        default_factory=dict,
+        sa_column=Column(
+            JSON().with_variant(JSONB(), "postgresql"),
+            nullable=False,
+            default=dict,
+        ),
+    )
     allow_private_network: bool = Field(default=False, sa_column=Column(Boolean, nullable=False))
-    # GLM-family thinking toggle (CoT). Default ON: reasoning models are
-    # designed around CoT; flipping this OFF reverts them to short,
-    # lower-quality outputs. Admin's responsibility to disable on
-    # non-reasoning models. See ``alembic/versions/0006_*.py``.
-    thinking_enabled: bool = Field(default=True, sa_column=Column(Boolean, nullable=False))
     is_active: bool = Field(default=True, sa_column=Column(Boolean, nullable=False))
     last_connected_at: Optional[datetime] = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
@@ -983,6 +1000,33 @@ class TaskRunStageORM(SQLModel, table=True):
     )
 
 
+class ImageStyleORM(SQLModel, table=True):
+    """文生图风格模板 (migration 0024). name 唯一; purpose ∈ COVER/BODY/GENERAL."""
+
+    __tablename__ = "image_styles"
+    __table_args__ = (UniqueConstraint("name"),)
+
+    id: uuid.UUID = Field(
+        default_factory=uuid.uuid4,
+        sa_column=Column(UUID(as_uuid=True), primary_key=True),
+    )
+    name: str = Field(sa_column=Column(String(120), nullable=False))
+    purpose: str = Field(sa_column=Column(String(16), nullable=False))  # COVER/BODY/GENERAL
+    prompt: str = Field(sa_column=Column(Text, nullable=False))
+    aspect_ratio: Optional[str] = Field(
+        default=None, sa_column=Column(String(16), nullable=True)
+    )
+    is_active: bool = Field(default=True, sa_column=Column(Boolean, nullable=False))
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+    updated_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+
+
 # All entities registered
 __all__ = [
     "SystemConfig",
@@ -1003,4 +1047,5 @@ __all__ = [
     "UsageMetricORM",
     "TaskEventORM",
     "TaskRunStageORM",
+    "ImageStyleORM",
 ]

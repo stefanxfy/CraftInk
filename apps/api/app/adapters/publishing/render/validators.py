@@ -21,6 +21,10 @@ FORBIDDEN: list[tuple[re.Pattern, str]] = [
     (re.compile(r"@media", re.I), "@media 媒体查询不被支持"),
     (re.compile(r"@keyframes", re.I), "@keyframes 动画不被支持"),
     (re.compile(r"display\s*:\s*grid", re.I), "display:grid 不被支持, 请用 flex"),
+    (
+        re.compile(r"display\s*:\s*inline-block", re.I),
+        "display:inline-block 在微信端不可靠 (span 盒模型塌缩), 用 ● 字符/flex 替代",
+    ),
     (re.compile(r"var\s*\(\s*--", re.I), "CSS 变量 var(--x) 不被支持, 请写死值"),
     (
         re.compile(r"url\s*\(\s*['\"]?https?://[^)]*\.(woff2?|ttf|otf|eof)", re.I),
@@ -48,3 +52,43 @@ def validate_gzh_html(html: str) -> tuple[list[str], list[str]]:
         warnings.append("未使用 <span leaf> 包裹 (粘贴路径才需要; API 路径 draft/add 可选)")
 
     return errors, warnings
+
+
+# 主题级校验: 文本/行内标签用盒模型 (width/height/display:inline-block) 是坑 ①
+# (span 圆点塌缩)。块级/replaced (img/table/th/td/hr) 允许 width。HTML 级
+# ``validate_gzh_html`` 查不了 width/height 在文本标签 (因 img/table 合法),
+# 这里按 tag→style 精确区分 (design §4.6 守门)。
+_TEXT_TAGS = frozenset({
+    "h1", "h2", "h3", "h4", "h5", "h6", "p", "blockquote", "pre", "code",
+    "ul", "ol", "li", "a", "strong", "em", "del", "span", "underline",
+})
+_WIDTH_OK_TAGS = frozenset({"img", "table", "th", "td", "hr"})
+_TEXT_TAG_FORBIDDEN_CSS = [
+    # (?<![-\w]) 排除连字符/单词前缀: line-height / max-width / min-width 不算
+    (re.compile(r"(?<![-\w])width\s*:", re.I), "width:"),
+    (re.compile(r"(?<![-\w])height\s*:", re.I), "height:"),
+    (re.compile(r"display\s*:\s*inline-block", re.I), "display:inline-block"),
+    (re.compile(r"position\s*:", re.I), "position:"),
+    (re.compile(r"float\s*:", re.I), "float:"),
+]
+
+
+def validate_theme_styles(styles: dict) -> list[str]:
+    """主题 STYLES 字典合规校验 (design §4.6)。
+
+    文本/行内标签 (``_TEXT_TAGS``) 的 style 值禁盒模型属性 (坑 ①: span 圆点
+    塌缩)。``img``/``table``/``th``/``td``/``hr`` 允许 ``width``/``max-width``
+    (块级/replaced)。返回 error 描述列表 (空 = 合规)。
+
+    ``styles`` = 主题 ``STYLES`` dict (HTML tag → 内联 style 字符串)。
+    """
+    errors: list[str] = []
+    for tag, style in styles.items():
+        if tag not in _TEXT_TAGS:
+            continue  # img/table/th/td/hr 等允许 width; 非文本标签不查
+        for rx, prop in _TEXT_TAG_FORBIDDEN_CSS:
+            if rx.search(style):
+                errors.append(
+                    f"<{tag}> style 含 {prop} (文本标签用盒模型在微信端塌缩, design §4.6 坑①)"
+                )
+    return errors

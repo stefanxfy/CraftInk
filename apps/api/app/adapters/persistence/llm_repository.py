@@ -29,14 +29,13 @@ class LlmProviderRepositoryImpl:
             id=config.id,
             display_name=config.display_name,
             preset_key=config.preset_key,
+            modality=config.modality,
             base_url=config.base_url,
             api_key_ciphertext=config.api_key_ciphertext,
             model_name=config.model_name,
-            temperature=int(round(config.temperature * 1000)),
-            max_tokens=config.max_tokens,
-            timeout_seconds=config.timeout_seconds,
+            models=list(config.models),
+            settings=dict(config.settings),
             allow_private_network=config.allow_private_network,
-            thinking_enabled=config.thinking_enabled,
             is_active=config.is_active,
         )
         self._session.add(orm)
@@ -49,14 +48,14 @@ class LlmProviderRepositoryImpl:
             )
         ).scalar_one()
         row.display_name = config.display_name
+        row.preset_key = config.preset_key
+        row.modality = config.modality
         row.base_url = config.base_url
         row.api_key_ciphertext = config.api_key_ciphertext
         row.model_name = config.model_name
-        row.temperature = int(round(config.temperature * 1000))
-        row.max_tokens = config.max_tokens
-        row.timeout_seconds = config.timeout_seconds
+        row.models = list(config.models)
+        row.settings = dict(config.settings)
         row.allow_private_network = config.allow_private_network
-        row.thinking_enabled = config.thinking_enabled
         row.is_active = config.is_active
         await self._session.flush()
 
@@ -75,13 +74,12 @@ class LlmProviderRepositoryImpl:
             updated_at=row.updated_at,
             display_name=row.display_name,
             preset_key=row.preset_key,
+            modality=row.modality,
             base_url=row.base_url,
             api_key_ciphertext=row.api_key_ciphertext,
             model_name=row.model_name,
-            temperature=(row.temperature or 700) / 1000.0,
-            max_tokens=row.max_tokens,
-            timeout_seconds=row.timeout_seconds,
+            models=list(row.models or []),
+            settings=dict(row.settings or {}),
             allow_private_network=row.allow_private_network,
-            thinking_enabled=row.thinking_enabled,
             is_active=row.is_active,
         )

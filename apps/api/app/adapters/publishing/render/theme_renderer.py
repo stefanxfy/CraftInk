@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import logging
 from typing import Any, Optional
 
 import markdown as _md
@@ -21,6 +22,12 @@ from pygments.token import Token
 from pygments.util import ClassNotFound
 
 from app.adapters.publishing.render.themes.moyu_green import THEME as _MOYU_GREEN
+from app.adapters.publishing.render.validators import (
+    validate_gzh_html,
+    validate_theme_styles,
+)
+
+logger = logging.getLogger(__name__)
 
 # 主题注册表; 加主题 = import + 在此注册一行。
 _THEMES: dict[str, dict[str, Any]] = {
@@ -66,7 +73,20 @@ def render_markdown_to_wechat_html(
     _style_code_blocks(soup)  # 代码块 → macOS 风格 (覆盖默认 pre 样式)
     if annotations:
         _apply_annotations(soup, annotations, theme)
-    return str(soup)
+    # 微信合规守门 (design §4.6): render 末尾兜底校验。违规 (class/id/<style>/
+    # display:inline-block/文本标签 width 等) → raise, 避免残缺 HTML 发微信被过滤。
+    # 之前 span+width/height 圆点消失就是这样漏到微信端才发现的; 现在守门前置。
+    html_str = str(soup)
+    gzh_errors, gzh_warnings = validate_gzh_html(html_str)
+    for w in gzh_warnings:
+        logger.warning("render 微信合规 warning: %s", w)
+    errors = gzh_errors + validate_theme_styles(styles)
+    if errors:
+        raise ValueError(
+            f"微信 HTML 合规校验失败 ({len(errors)} 处):\n"
+            + "\n".join(f"  - {e}" for e in errors)
+        )
+    return html_str
 
 
 def _normalize_md(md_text: str) -> str:

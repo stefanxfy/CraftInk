@@ -10,22 +10,23 @@ import {
 import type {
   ArticleVersionSnapshot,
   CreateDirectoryInput,
+  CreateImageStyleInput,
   CreateLlmProviderInput,
   CreateStyleInput,
   CreateStyleVersionInput,
   CreateTaskInput,
+  CreateWebSearchProviderInput,
   DirectoryDto,
   EvolutionProposal,
   EvolutionProposalStatus,
   ExtractStyleInput,
   ExtractStyleResponse,
+  ImageStyleDto,
+  ImageStylePurpose,
   ImportMarkdownInput,
   ImportProjectInput,
   ImportWebInput,
   LlmProviderDto,
-  WebSearchProviderDto,
-  CreateWebSearchProviderInput,
-  UpdateWebSearchProviderInput,
   MaterialChunkDto,
   MaterialDto,
   MaterialSearchFilters,
@@ -43,9 +44,12 @@ import type {
   TaskRunSnapshot,
   TaskSummary,
   TransferArticleInput,
+  UpdateImageStyleInput,
   UpdateLlmProviderInput,
   UpdatePromptInput,
   UpdateStyleInput,
+  UpdateWebSearchProviderInput,
+  WebSearchProviderDto,
   WritingStyle,
   WritingStyleVersion,
 } from '../../types';
@@ -968,6 +972,47 @@ export function useTestProvider() {
   return useMutation({
     mutationFn: async (id: string) =>
       apiPost<{ ok: boolean; message: string }>(`/llm-providers/${id}/test`, {}),
+  });
+}
+
+// ---------- Image styles ----------
+
+export function useImageStyles(purpose?: ImageStylePurpose) {
+  return useQuery({
+    queryKey: ['image-styles', purpose ?? 'all'],
+    queryFn: async () =>
+      apiGet<ImageStyleDto[]>('/image-styles', purpose ? { purpose } : undefined),
+  });
+}
+
+export function useCreateImageStyle() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: CreateImageStyleInput) =>
+      apiPost<ImageStyleDto>('/image-styles', input),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['image-styles'] }),
+  });
+}
+
+export function useUpdateImageStyle() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      id,
+      input,
+    }: {
+      id: string;
+      input: UpdateImageStyleInput;
+    }) => apiPatch<ImageStyleDto>(`/image-styles/${id}`, input),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['image-styles'] }),
+  });
+}
+
+export function useDeleteImageStyle() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (id: string) => apiDelete<void>(`/image-styles/${id}`),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['image-styles'] }),
   });
 }
 
