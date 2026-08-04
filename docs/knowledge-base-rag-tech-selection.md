@@ -445,7 +445,7 @@ CREATE INDEX idx_word_dict_text  ON word_dictionary (word_text);
 migration 不再 TRUNCATE,而是新增并行列,后台填满后原子切流:
 
 ```python
-# apps/api/alembic/versions/0025_embed_1024.py
+# apps/api/alembic/versions/0026_embed_1024.py
 def upgrade():
     # 1. 新增 1024 维列(旧 256 列保留,双写期共存)
     op.execute("ALTER TABLE material_embeddings ADD COLUMN embedding_v1024 vector(1024)")
@@ -489,7 +489,7 @@ def reimport_all_materials():
 re-import 完成后原子切流:
 
 ```python
-# apps/api/alembic/versions/0026_embed_1024_cutover.py
+# apps/api/alembic/versions/0027_embed_1024_cutover.py
 def upgrade():
     # 1. 验证 embedding_v1024 已填满(无 NULL,行数 = 旧列行数)
     # 2. 重建 HNSW 索引指向新列
@@ -499,8 +499,11 @@ def upgrade():
     # 3. 删旧列 + 旧索引
     op.execute("DROP INDEX IF EXISTS ix_material_embeddings_hnsw")
     op.execute("ALTER TABLE material_embeddings DROP COLUMN embedding")
-    op.execute("ALTER TABLE material_embeddings RENAME COLUMN embedding_v1024 TO embedding")
-    # 4. 应用层读取目标已切到 'embedding'
+    # 4. (实现取舍 2026-08-03)0027 实际**保留** ``embedding_v1024`` 列名,
+    #    不执行 RENAME。应用层(ORM ``models.py``、``search_chunks_by_vector``、
+    #    ``_persist_embedding``)已统一读写 ``embedding_v1024``;RENAME 反而要
+    #    同步改多处代码且风险更大。功能完全等价:旧 256 列已删、HNSW 已指向
+    #    新列。如未来需对齐"无版本后缀"列名,可在维护窗口补 RENAME + 应用层 sed。
 ```
 
 **feature flag 控制**:re-import 期间,`EMBEDDING_VERSION=v1024` flag 控制读取目标;旧列未删前可随时回滚。
@@ -509,7 +512,7 @@ def upgrade():
 
 | 规模 | bge-m3 CPU INT8 估算 | 备注 |
 |---|---|---|
-| 1 万 chunk | ~15-30 分钟 | batch=32,~3s/batch(§5.1 数字待实测,可能 2-4s) |
+| 1 万 chunk | **~8.8 分钟** | batch=32,CPU ~53ms/chunk(fp32,~19 chunks/s,2026-08-03 B0 实测,见 §5.1) |
 | 10 万 chunk | ~2.5-5 小时 | 后台 Celery,可断点续跑 |
 | GB 级项目源码(R2) | 单素材可能数十万 chunk | 需流式分片,不可阻塞 |
 
@@ -611,6 +614,22 @@ def get_embedder() -> BGEM3FlagModel:
 
 > **⚠️ 审查修订(P8):CPU 推理速度待实测**
 > 原文档"INT8 单 chunk ~80ms / batch ~1.2s"偏乐观。bge-m3 是 XLM-RoBERTa-large(560M 参数),实测 CPU FP32 单条通常 300-500ms;INT8 量化能加速但到 80ms 不现实。**第一阶段只用 dense 输出**(`return_sparse=False`,省掉 sparse head forward),比取三路快 20-30%。**Phase B 必须先实测校准上表数字**,否则 §4.4 的迁移耗时预估会失真。
+>
+> **✅ B0 实测校准(2026-08-03,Mac M1 / 8 thread / torch 2.13)** — 详见 `var/bench/bge_m3_cpu_*.json`:
+>
+> | 配置 | ms/chunk | chunks/s | 实测 |
+> |---|---|---|---|
+> | FP32 batch=1 | ~113ms | 8.8 | 128 chunks × 2 passes |
+> | FP32 batch=32 | ~53ms | 18.9 | 4 batches × 2 passes |
+> | FP16 batch=1 | ~101ms | 9.9 | 128 chunks × 2 passes |
+> | FP16 batch=32 | ~54ms | 18.5 | 4 batches × 2 passes |
+>
+> **结论**:
+> 1. **Apple Silicon CPU 上 FP16 ≈ FP32**(FP16 走 CPU 路径时 torch 内部仍按 FP32 算,加速比 < 20%);真要省内存上 INT8 才有意义,但 FlagEmbedding 1.4.0 不支持 INT8 路径,需等上游。
+> 2. **batch=32 相对 batch=1 提速 ~2x**,但单 chunk 推理仍 ~50ms 大量空闲开销,纯 CPU 推理慢在常数开销而非矩阵乘法规模。
+> 3. **1 万 chunk 全量 re-import 实际 ~8.8 min**(batch=32,FP32),比文档预估 15-30 min 乐观;§4.4 估算已同步修订。
+> 4. **若部署到 x86 CPU(Xeon/EPYC)server**,预期再降 2-3x(Linux + AVX512 比 M1 软浮点省 cycle),需 B5 部署后实测;
+> 5. **qps 上限**:单 worker 18 chunks/s,query 端 0.2s/条(query 编码单条 ~50ms)。如果检索并发 ≥ 50qps,必须 TEI sidecar(§5.5)或加 worker。
 >
 > **部署建议**:
 > - 单 worker 总内存预算 **≥ 10 GB**(INT8)或 ≥ 16 GB(FP32);
@@ -1295,7 +1314,7 @@ Web 搜索 tool 已落地(方式 C,执行真实搜索 → reflect/rewrite 消费
 | Phase | 目标 | 关键产物 | 验收 |
 |---|---|---|---|
 | **A. 分片升级** | 替换 token 估算、加 overlap、加 tree-sitter、加 MarkItDown | `MarkdownParser` 升级版 / `TreeSitterParser` / `MarkitdownParser` | 单测:中英文 chunk 大小边界 / overlap 切分正确 / 代码按符号切分 |
-| **B. 向量化迁移 + 全量 re-import** | bge-m3 替换 HashBasedEmbedder,维度 256→1024,**全量重新解析素材**(非 re-embed),只用 dense,BM25 物化表(sparse 不采用) | `BgeM3Embedder` / `BgeReranker` / migration 0025-0026 / reimport_all Celery 任务 | 单测:embed dense 输出 / 双列过渡可回滚 / BM25 倒排写入与查询 |
+| **B. 向量化迁移 + 全量 re-import** | bge-m3 替换 HashBasedEmbedder,维度 256→1024,**全量重新解析素材**(非 re-embed),只用 dense,BM25 物化表(sparse 不采用) | `BgeM3Embedder` / `BgeReranker` / migration 0026-0027 / reimport_all Celery 任务 | 单测:embed dense 输出 / 双列过渡可回滚 / BM25 倒排写入与查询 |
 | **C. 检索栈搭建** | HybridRetriever + RRF + Rerank 端到端 | `apps/api/app/adapters/retrieval/` 全部新模块 / tools.py 改造 / recall@10 评估脚本 | 集成测试:在评估集上 recall@10 ≥ 0.80(评估集构建见 §9.1 P18) |
 | **D. Memory** | 长期记忆提取 + 检索复用 | `MemoryORM` / `ExtractMemoryHandler` / Memory 检索接入 | 单测 + 集成:文章完成后自动写 memory;新一轮任务开始时检索相关 memory |
 | **E. 大纲/审核状态机** | 满足 R3:主题 → 检索 → 大纲 → 审核 → 返工 → 写作 | `topic_search_graph` 新状态机 / LangGraph `interrupt` / PostgresSaver checkpoint | E2E:主题 → 大纲 → 用户审核 → approve → 写作完成 → 每个段落都有引用 chunk |
@@ -1304,12 +1323,17 @@ Web 搜索 tool 已落地(方式 C,执行真实搜索 → reflect/rewrite 消费
 ### 8.2 Phase A 详细里程碑
 
 ```
+A0. migration 0025:material_chunks 加 metadata JSONB 列(默认 '{}'),存代码 chunk 的
+    file_path / language / symbol_name / symbol_kind / start_line / end_line / parent_symbol
+    (见 §3.7)。文本 chunk 留空。此列必须先于 A3(tree-sitter)存在,否则代码 chunk 元数据无处落库。
 A1. 在 MarkdownParser 中替换 token 估算为 bge-m3 tokenizer(AutoTokenizer.from_pretrained)
 A2. 实现 overlap 切分(基于 jieba 句号位置)
-A3. 引入 tree-sitter,实现 TreeSitterParser(支持 python/typescript/javascript/go/rust/java)
+A3. 引入 tree-sitter,实现 TreeSitterParser(支持 python/typescript/javascript/go/rust/java);
+    产出的代码 chunk 带 metadata,写入 A0 新增的列
 A4. 引入 MarkItDown,实现 MarkitdownParser
-A5. 更新 ImportMaterialHandler 路由,新增 TreeSitterParser 与 MarkitdownParser 分支
-A6. 单测覆盖各 parser 边界
+A5. 更新 ImportMaterialHandler 路由,新增 TreeSitterParser 与 MarkitdownParser 分支;
+    chunk 写入时按类型填充 metadata(代码 chunk 必填,文本 chunk 留空)
+A6. 单测覆盖各 parser 边界 + metadata 写入/读取
 ```
 
 ### 8.3 Phase B 详细里程碑
@@ -1322,11 +1346,11 @@ B0. 【实测先行】单测 bge-m3 CPU 推理速度,校准 §5.1 资源表(否�
 B1. 实现 BgeM3Embedder(FlagEmbedding)
 B2. 实现 BgeReranker(FlagEmbedding FlagReranker)
 B3. 改造 EmbeddingService:删除 HashBasedEmbedder,默认注入 BgeM3Embedder
-B4. migration 0025:新增 embedding_v1024 列 + word_dictionary/bm25_terms 表(双列过渡,不 TRUNCATE,见 §4.4.1;sparse_lexical 本阶段不建)
+B4. migration 0026:新增 embedding_v1024 列 + word_dictionary/bm25_terms 表(双列过渡,不 TRUNCATE,见 §4.4.1;sparse_lexical 本阶段不建)
 B5. worker_init hook 加载 bge-m3 + bge-reranker
 B6. Celery 任务 reimport_all_materials:全量重新解析素材 + 新维度嵌入 + 写倒排表(见 §4.4.2)
 B7. 后台跑 reimport,提供进度查询 + 断点续跑
-B8. 验证 embedding_v1024 填满 → migration 0026 切流:重建 HNSW + 删旧列(见 §4.4.3)
+B8. 验证 embedding_v1024 填满 → migration 0027 切流:重建 HNSW + 删旧列(见 §4.4.3)
 B9. 单测覆盖:embed dense 输出正确 / BM25 倒排写入与查询 / BM25 计算正确 / 双列过渡可回滚
 ```
 

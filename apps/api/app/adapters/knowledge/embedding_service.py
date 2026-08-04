@@ -1,36 +1,28 @@
 """Embedding service for material chunks (T080 / US3 / FR-005).
 
-Strategy:
-  - Default: deterministic hash-based 256-dim vectors. This keeps tests fast
-    and lets `SearchMaterialQuery` work without an external LLM dependency.
-  - Pluggable: a future real embedder can swap in via the `set_default()`
-    class method without changing call sites.
-  - L2-normalised so cosine similarity reduces to dot product.
+The previous ``HashBasedEmbedder`` (256-dim trigram hash) has been removed
+in Phase B: it never captured semantic meaning, was used only as a
+search-pipeline placeholder, and the 256-dim column is replaced by
+1024-dim bge-m3 vectors (see [docs/knowledge-base-rag-tech-selection.md §4](../docs/knowledge-base-rag-tech-selection.md) for the migration plan).
 
-The hash-based embedder is *not* a real language model — it does not capture
-semantic meaning beyond bag-of-trigrams. It exists so:
-  1. Tests are reproducible.
-  2. The pgvector pipeline is wired end-to-end without paying LLM costs.
-  3. Real embeddings can drop in later (US7 polish).
+The current contract:
+  - ``EmbeddingService`` accepts an ``Embedder`` (Protocol with
+    ``model_name`` / ``dimension`` / ``embed(list[str])``).
+  - The default embedder is **not** hard-coded. Production wires it up
+    via ``EmbeddingService.set_default(BgeM3Embedder())`` at worker init
+    (see ``infrastructure/celery/app.py``).
+  - Tests either pass an embedder to the constructor or call
+    ``set_default(...)`` inside a fixture with a ``finally`` reset.
+  - Constructing ``EmbeddingService()`` with no embedder configured
+    raises ``RuntimeError`` — silent fallback to a fake embedder would
+    hide production wiring bugs.
+
+All embeddings are L2-normalised so cosine similarity reduces to a dot
+product (the pgvector operator we use).
 """
 from __future__ import annotations
 
-import hashlib
-import math
-from typing import Iterable, Protocol
-
-
-_DIM = 256
-
-
-def _tokenise(text: str) -> Iterable[str]:
-    """Character-trigram bag — language-agnostic, deterministic."""
-    text = text.lower().strip()
-    if not text:
-        return []
-    if len(text) < 3:
-        return [text]
-    return (text[i : i + 3] for i in range(len(text) - 2))
+from typing import Protocol
 
 
 class Embedder(Protocol):
@@ -39,29 +31,6 @@ class Embedder(Protocol):
     @property
     def dimension(self) -> int: ...
     def embed(self, texts: list[str]) -> list[list[float]]: ...
-
-
-class HashBasedEmbedder:
-    """Deterministic trigram-hash embedder; L2-normalised output."""
-
-    model_name = "hash-trigram-v1"
-    dimension = _DIM
-
-    def embed(self, texts: list[str]) -> list[list[float]]:
-        return [_embed_one(t) for t in texts]
-
-
-def _embed_one(text: str) -> list[float]:
-    vec = [0.0] * _DIM
-    for token in _tokenise(text):
-        digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
-        idx = int.from_bytes(digest[:4], "big") % _DIM
-        sign = 1.0 if (digest[4] & 1) else -1.0
-        vec[idx] += sign
-    norm = math.sqrt(sum(x * x for x in vec))
-    if norm == 0:
-        return vec
-    return [x / norm for x in vec]
 
 
 def cosine_sim(a: list[float], b: list[float]) -> float:
@@ -74,8 +43,18 @@ def cosine_sim(a: list[float], b: list[float]) -> float:
 class EmbeddingService:
     """Thin facade — keeps call sites stable as the embedder swaps."""
 
+    _default_embedder: Embedder | None = None
+
     def __init__(self, embedder: Embedder | None = None) -> None:
-        self._embedder: Embedder = embedder or HashBasedEmbedder()
+        if embedder is None:
+            embedder = self._default_embedder
+        if embedder is None:
+            raise RuntimeError(
+                "EmbeddingService has no embedder configured. "
+                "Pass one explicitly or call EmbeddingService.set_default(...) "
+                "once at process startup (worker_init / api startup)."
+            )
+        self._embedder: Embedder = embedder
 
     @property
     def model_name(self) -> str:
@@ -96,10 +75,17 @@ class EmbeddingService:
 
     @classmethod
     def set_default(cls, embedder: Embedder) -> None:
-        """Test seam — replace the global embedder (single instance per process)."""
-        cls._default_embedder = embedder  # type: ignore[attr-defined]
+        """Set the process-wide default embedder.
+
+        Called once at worker init (see ``infrastructure/celery/app.py``).
+        Tests use this in a ``try/finally`` to swap in a fake and reset.
+        """
+        cls._default_embedder = embedder
 
     @classmethod
     def default(cls) -> "EmbeddingService":
-        emb = getattr(cls, "_default_embedder", None)
+        emb = cls._default_embedder
         return cls(emb)
+
+
+__all__ = ["EmbeddingService", "Embedder", "cosine_sim"]

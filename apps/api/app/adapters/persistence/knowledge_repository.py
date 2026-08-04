@@ -8,19 +8,24 @@ re-derive the original payload without re-fetching from the client.
 from __future__ import annotations
 
 import uuid
+from collections import Counter
+from typing import Iterable
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.application.ports.material_repository import RetrievedChunk
 from app.domain.knowledge.material import Directory, Material, MaterialChunk
 from app.infrastructure.db.models import (
+    BM25TermORM,
     DirectoryORM,
     MaterialChunkORM,
     MaterialEmbeddingORM,
     MaterialORM,
+    WordDictionaryORM,
 )
 
 
@@ -129,6 +134,7 @@ class MaterialRepositoryImpl:
             ordinal=chunk.ordinal,
             content_md=chunk.content_md,
             token_count=chunk.token_count,
+            chunk_metadata=chunk.chunk_metadata,
         )
         self._session.add(orm)
         await self._session.flush()
@@ -155,6 +161,7 @@ class MaterialRepositoryImpl:
             ordinal=row.ordinal,
             content_md=row.content_md,
             token_count=row.token_count,
+            chunk_metadata=row.chunk_metadata or {},
         )
 
     async def chunk_count(self, material_id: uuid.UUID) -> int:
@@ -175,11 +182,17 @@ class MaterialRepositoryImpl:
     ) -> list[RetrievedChunk]:
         """ANN over ``material_embeddings`` using pgvector cosine_distance.
 
-        ``query_vec`` must match the column dimension (256). The retriever
-        node owns producing a vector of the right size via the configured
-        Embedder. Scope by ``material_ids`` when the task pinned specific
-        materials (``selected_material_ids``); pass ``None`` to search the
-        whole READY corpus.
+        ``query_vec`` must match the column dimension (1024 for bge-m3).
+        The retriever node owns producing a vector of the right size via
+        the configured Embedder. Scope by ``material_ids`` when the task
+        pinned specific materials (``selected_material_ids``); pass
+        ``None`` to search the whole READY corpus.
+
+        Phase B cutover: searches the new 1024-dim ``embedding_v1024``
+        column. The legacy 256-dim column is left NULL by
+        ``ImportMaterialHandler._persist_embedding`` and is dropped in
+        migration 0027 once the corpus is fully back-filled. See
+        docs/knowledge-base-rag-tech-selection.md §4.4.1.
 
         Ordering: ascending cosine distance (lower = more similar). We
         do not impose a similarity floor — the retriever node decides how
@@ -190,11 +203,11 @@ class MaterialRepositoryImpl:
         When scoping by ``material_ids`` we therefore JOIN through
         ``material_chunks`` and filter there. SQL planner can push the
         predicate past the JOIN and still use the HNSW index on
-        ``material_embeddings.embedding``.
+        ``material_embeddings.embedding_v1024``.
         """
         chunk_alias = aliased(MaterialChunkORM)
 
-        dist = MaterialEmbeddingORM.embedding.cosine_distance(query_vec).label("dist")
+        dist = MaterialEmbeddingORM.embedding_v1024.cosine_distance(query_vec).label("dist")
         stmt = (
             select(
                 MaterialEmbeddingORM.chunk_id,
@@ -251,6 +264,308 @@ class MaterialRepositoryImpl:
             retry_count=row.retry_count or 0,
             payload_cache=row.payload_cache,
         )
+
+    # ------------------------------------------------------------------
+    # Phase B reimport helpers — cascade-delete chunks/embeddings/bm25
+    # ------------------------------------------------------------------
+
+    async def delete_chunks_for_material(self, material_id: uuid.UUID) -> int:
+        """Delete all chunks for ``material_id`` and maintain ``word_dictionary.df``.
+
+        FK cascade removes the chunks' embeddings and bm25_terms rows, but
+        ``word_dictionary.df`` is application-maintained (per §4.3.5) — the
+        cascade cannot decrement it. Before deleting the chunks we compute
+        each affected word's chunk-count contribution within this material
+        and decrement ``df`` by exactly that amount, then drop any word
+        whose ``df`` reaches 0 (orphaned — no chunk references it anymore).
+
+        This is the inverse of ``add_bm25_terms``'s ``df += 1`` per chunk.
+        Without it, reimport (delete + re-add) would monotonically inflate
+        ``df`` and depress IDF on every run (audit finding H1). The
+        ``WordDictionaryORM`` docstring already promised this maintenance —
+        this is the implementation that was missing.
+
+        Order matters for FK safety:
+          1. collect chunk_ids
+          2. compute per-word chunk contribution (while bm25 rows exist)
+          3. ``df -= contribution`` for each affected word
+          4. delete chunks → FK CASCADE clears embeddings + bm25_terms
+          5. delete words whose df reached 0 (now unreferenced, safe)
+
+        All steps run in the caller's transaction, so a failure between
+        the df decrement and the chunk delete rolls back atomically.
+
+        Returns the number of chunks deleted.
+        """
+        # 1. Collect this material's chunk ids (empty → nothing to do).
+        chunk_ids = (
+            await self._session.execute(
+                select(MaterialChunkORM.id).where(
+                    MaterialChunkORM.material_id == material_id
+                )
+            )
+        ).scalars().all()
+        if not chunk_ids:
+            return 0
+
+        # 2. Per-word chunk contribution within these chunks. bm25_terms PK
+        #    is (word_id, chunk_id), so one row == one (word, chunk) pair;
+        #    count(*) grouped by word_id is exactly the number of chunks
+        #    being deleted that contain that word.
+        contrib_rows = (
+            await self._session.execute(
+                select(BM25TermORM.word_id, func.count().label("cnt"))
+                .where(BM25TermORM.chunk_id.in_(chunk_ids))
+                .group_by(BM25TermORM.word_id)
+            )
+        ).all()
+
+        # 3. Decrement df by each word's contribution. One UPDATE per word
+        #    keeps the ``df - cnt`` expression portable and readable; a
+        #    material's chunk count is small (≤ hundreds) so the loop cost
+        #    is negligible vs. a single reimport's embed work.
+        for word_id, cnt in contrib_rows:
+            await self._session.execute(
+                update(WordDictionaryORM)
+                .where(WordDictionaryORM.word_id == word_id)
+                .values(df=WordDictionaryORM.df - cnt)
+            )
+
+        # 4. Delete the chunks — FK ON DELETE CASCADE clears their
+        #    material_embeddings + bm25_terms rows.
+        result = await self._session.execute(
+            delete(MaterialChunkORM)
+            .where(MaterialChunkORM.material_id == material_id)
+            .returning(MaterialChunkORM.id)
+        )
+        deleted = result.scalars().all()
+
+        # 5. Drop words whose df reached 0 (or clamps negative from a past
+        #    accounting bug). After step 4 their bm25 rows are gone, so no
+        #    FK references remain — safe to delete. A word that also
+        #    appears in *other* materials keeps df > 0 and survives.
+        if contrib_rows:
+            await self._session.execute(
+                delete(WordDictionaryORM).where(WordDictionaryORM.df <= 0)
+            )
+
+        await self._session.flush()
+        return len(deleted)
+
+    # ------------------------------------------------------------------
+    # BM25 inverted index (Phase B) — see docs/knowledge-base-rag-tech-selection.md §4.3.4
+    # ------------------------------------------------------------------
+
+    async def add_bm25_terms(
+        self,
+        chunk_id: uuid.UUID,
+        tokens: Iterable[str],
+    ) -> int:
+        """Persist BM25 terms for one chunk and maintain ``word_dictionary.df``.
+
+        ``tokens`` is a counter-like iterable (any iterable of (token, count)).
+        Implementation:
+          1. For each unique token, INSERT into ``word_dictionary`` if missing
+             (ON CONFLICT DO NOTHING) and bump ``df`` for any chunk that
+             contains it.
+          2. INSERT into ``bm25_terms`` (word_id, chunk_id, tf).
+
+        We bump df inside the same transaction so a partial failure rolls
+        back atomically (per §4.3.5: explicit application-level maintenance,
+        not PG triggers).
+
+        Returns the number of unique terms written.
+        """
+        # Coerce ``tokens`` to a Counter so duplicate tokens are summed.
+        if isinstance(tokens, Counter):
+            tf_counts = tokens
+        elif isinstance(tokens, dict):
+            tf_counts = Counter(tokens)
+        else:
+            tf_counts = Counter(tokens)
+        if not tf_counts:
+            return 0
+
+        # 1. Atomic upsert with df increment: new rows start at df=1,
+        # existing rows bump df += 1. This preserves the semantic that
+        # ``df`` counts how many chunks contain the word (per §4.3.4).
+        # The previous INSERT-then-UPDATE pattern double-counted new
+        # words (df=2 after the first chunk); fixed here.
+        unique_words = list(tf_counts.keys())
+        stmt_insert = pg_insert(WordDictionaryORM).values(
+            [{"word_text": w, "df": 1} for w in unique_words]
+        )
+        stmt_insert = stmt_insert.on_conflict_do_update(
+            index_elements=["word_text"],
+            set_={"df": WordDictionaryORM.df + 1},
+        )
+        await self._session.execute(stmt_insert)
+
+        # 2. Look up word_id for each unique word and insert bm25 rows.
+        word_id_stmt = select(WordDictionaryORM.word_id, WordDictionaryORM.word_text).where(
+            WordDictionaryORM.word_text.in_(unique_words)
+        )
+        rows = (await self._session.execute(word_id_stmt)).all()
+        word_id_by_text = {r.word_text: r.word_id for r in rows}
+
+        bm25_rows = [
+            {
+                "word_id": word_id_by_text[t],
+                "chunk_id": chunk_id,
+                "tf": int(tf),
+            }
+            for t, tf in tf_counts.items()
+            if t in word_id_by_text
+        ]
+        if bm25_rows:
+            stmt_bm25 = pg_insert(BM25TermORM).values(bm25_rows)
+            stmt_bm25 = stmt_bm25.on_conflict_do_nothing(
+                index_elements=["word_id", "chunk_id"]
+            )
+            await self._session.execute(stmt_bm25)
+        await self._session.flush()
+        return len(bm25_rows)
+
+    async def search_bm25(
+        self,
+        query_tokens: Iterable[str],
+        *,
+        material_ids: list[uuid.UUID] | None = None,
+        limit: int = 50,
+        k1: float = 1.5,
+        b: float = 0.75,
+    ) -> list[RetrievedChunk]:
+        """BM25 score over chunks, scoped by ``material_ids``.
+
+        Formula (§4.3.4):
+            score(D, Q) = Σ IDF(qi) · (tf(qi, D) · (k1+1)) / (tf(qi, D) + k1·(1 - b + b·|D|/avgdl))
+            IDF(qi)     = log((N - df(qi) + 0.5) / (df(qi) + 0.5) + 1)
+
+        where ``N`` is the number of distinct chunks containing at least one
+        query token (so the rare-word IDF is meaningful), ``avgdl`` is the
+        average chunk length in tokens over the same set, and ``|D|`` is the
+        chunk's token count. We cap at ``limit`` results, descending score.
+
+        Stop-word filter: ``df < 2`` are dropped (per §4.3.5: extremely rare
+        words inflate IDF and add noise).
+        """
+        unique_tokens = list({t for t in query_tokens if t})
+        if not unique_tokens:
+            return []
+
+        chunk_alias = aliased(MaterialChunkORM)
+
+        # 1. Find word_ids for the query tokens (skip unknown words).
+        word_id_rows = (
+            await self._session.execute(
+                select(WordDictionaryORM.word_id, WordDictionaryORM.df).where(
+                    WordDictionaryORM.word_text.in_(unique_tokens),
+                    WordDictionaryORM.df >= 2,  # stop-word / rare filter
+                )
+            )
+        ).all()
+        if not word_id_rows:
+            return []
+        word_ids = [r.word_id for r in word_id_rows]
+        df_map = {r.word_id: r.df for r in word_id_rows}
+        # N is computed from the candidate rows below — see comment there.
+
+        # 2. Pull (chunk_id, tf, material_id) for the matching bm25 rows.
+        stmt = (
+            select(
+                BM25TermORM.chunk_id,
+                BM25TermORM.word_id,
+                BM25TermORM.tf,
+                chunk_alias.material_id,
+                chunk_alias.ordinal,
+                chunk_alias.content_md,
+                chunk_alias.token_count,
+            )
+            .join(chunk_alias, chunk_alias.id == BM25TermORM.chunk_id)
+            .where(BM25TermORM.word_id.in_(word_ids))
+        )
+        if material_ids:
+            stmt = stmt.where(chunk_alias.material_id.in_(material_ids))
+        rows = (await self._session.execute(stmt)).all()
+        if not rows:
+            return []
+
+        # N = number of distinct chunks containing at least one query token
+        # (per §4.3.4). The previous ``sum(df)`` over-counted chunks that
+        # contained several query tokens, inflating N and every IDF with
+        # it. Distinct candidate chunk_ids is the correct candidate-set
+        # corpus size; reused for avgdl so we don't build the list twice.
+        candidate_chunk_ids = {r.chunk_id for r in rows}
+        N = len(candidate_chunk_ids)
+
+        # 3. Aggregate scores per chunk.
+        # Use raw SQL for avgdl since we need a single aggregate across the
+        # candidate set only — easier than a Python roundtrip.
+        avgdl_row = (
+            await self._session.execute(
+                select(func.avg(MaterialChunkORM.token_count)).where(
+                    MaterialChunkORM.id.in_(candidate_chunk_ids)
+                )
+            )
+        ).scalar_one()
+        avgdl = float(avgdl_row or 1.0) or 1.0
+
+        import math
+
+        per_chunk: dict[uuid.UUID, dict] = {}
+        for r in rows:
+            entry = per_chunk.setdefault(
+                r.chunk_id,
+                {
+                    "chunk_id": r.chunk_id,
+                    "material_id": r.material_id,
+                    "ordinal": r.ordinal,
+                    "content_md": r.content_md,
+                    "score": 0.0,
+                },
+            )
+            tf = r.tf
+            df = df_map.get(r.word_id, 1)
+            # BM25 IDF (Robertson–Sparck Jones, BM25+ formulation):
+            #   log((N - df + 0.5) / (df + 0.5) + 1)
+            # Range [-1, log(N+1)]; the +1 inside ensures non-negative.
+            idf = math.log((N - df + 0.5) / (df + 0.5) + 1.0)
+            dl = float(r.token_count or 0)
+            denom = tf + k1 * (1 - b + b * dl / avgdl)
+            entry["score"] += idf * (tf * (k1 + 1)) / denom
+
+        ordered = sorted(per_chunk.values(), key=lambda x: x["score"], reverse=True)
+        out: list[RetrievedChunk] = []
+        for entry in ordered[:limit]:
+            out.append(
+                RetrievedChunk(
+                    chunk_id=entry["chunk_id"],
+                    material_id=entry["material_id"],
+                    ordinal=entry["ordinal"],
+                    content_md=entry["content_md"],
+                    # BM25 higher = better; the HybridRetriever (Phase C4)
+                    # normalises to a "score" field so the RRF fusion can
+                    # rank-merge. We expose it as a positive distance proxy.
+                    distance=1.0 / (1.0 + entry["score"]),
+                )
+            )
+        return out
+
+    async def get_db_stats(self) -> dict[str, int]:
+        """Phase B reimport observability — quick corpus counts."""
+        chunk_count = (await self._session.execute(select(func.count(MaterialChunkORM.id)))).scalar_one()
+        embed_count = (await self._session.execute(
+            select(func.count(MaterialEmbeddingORM.id))
+            .where(MaterialEmbeddingORM.embedding_v1024.is_not(None))
+        )).scalar_one()
+        bm25_count = (await self._session.execute(select(func.count(BM25TermORM.word_id)))).scalar_one()
+        word_count = (await self._session.execute(select(func.count(WordDictionaryORM.word_id)))).scalar_one()
+        return {
+            "chunks": int(chunk_count or 0),
+            "embeddings_v1024": int(embed_count or 0),
+            "bm25_terms": int(bm25_count or 0),
+            "word_dictionary": int(word_count or 0),
+        }
 
 
 class DirectoryRepositoryImpl:

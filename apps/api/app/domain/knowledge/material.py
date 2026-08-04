@@ -29,7 +29,7 @@ class MaterialStatus(str, Enum):
 
 MATERIAL_TRANSITIONS = {
     "IMPORTING": frozenset({"READY", "FAILED"}),
-    "READY": frozenset({"FAILED", "ARCHIVED"}),
+    "READY": frozenset({"FAILED", "ARCHIVED", "IMPORTING"}),
     "FAILED": frozenset({"IMPORTING", "ARCHIVED"}),
     "ARCHIVED": frozenset(),
 }
@@ -53,12 +53,15 @@ class MaterialChunk(AggregateRoot):
     ordinal: int = 0
     content_md: str = ""
     token_count: int = 0
+    chunk_metadata: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.ordinal < 0:
             raise ValidationError("ordinal must be >= 0")
         if self.token_count < 0:
             raise ValidationError("token_count must be >= 0")
+        if not isinstance(self.chunk_metadata, dict):
+            raise ValidationError("chunk_metadata must be a dict")
 
 
 @dataclass

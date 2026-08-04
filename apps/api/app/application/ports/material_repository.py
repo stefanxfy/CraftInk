@@ -63,9 +63,9 @@ class MaterialRepository(Protocol):
         scopes the search to the task's ``selected_material_ids`` (or any
         subset); pass ``None`` to search across all READY materials.
 
-        The query_vec dimension must match the column dimension (256 for
-        the HashBasedEmbedder). The retriever node is responsible for
-        producing a correctly-sized vector via the configured Embedder."""
+        The query_vec dimension must match the column dimension (1024 for
+        bge-m3). The retriever node is responsible for producing a
+        correctly-sized vector via the configured Embedder."""
         ...
 
 

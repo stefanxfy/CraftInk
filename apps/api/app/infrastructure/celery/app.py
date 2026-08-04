@@ -28,6 +28,11 @@ def create_celery() -> Celery:
             # task_failure handlers via @celery_app.signal.connect. Without
             # this entry the worker boots but no usage capture happens.
             "app.worker.celery_signals",
+            # Phase B: reimport_all_materials is dispatched via send_task
+            # by the reimport admin endpoint. Without this include entry
+            # the worker silently drops "unregistered task" deliveries —
+            # same trap as the publish tasks above.
+            "app.worker.tasks.reimport_all",
         ],
     )
     app.conf.update(
@@ -90,3 +95,81 @@ def _on_task_failure(task_id, exception, traceback, einfo, sender=None, **kwargs
     from loguru import logger
 
     logger.error("task failed: id={} ex={}", task_id, exception)
+
+
+@signals.worker_process_init.connect
+def _on_worker_process_init(sender=None, **kwargs) -> None:  # noqa: ARG001
+    """Phase B: pre-load bge-m3 embedder + bge-reranker at worker boot.
+
+    Why this signal (not ``worker_ready``)
+    --------------------------------------
+    ``worker_ready`` fires once per worker process, like we want — but it
+    fires from the worker main process, and any subsequent ``fork`` splits
+    children OFF that loaded memory. The children then either share the
+    mapped pages (copy-on-write, OK) or have to reload on first task
+    (worse — first embed call then takes ~30s for the FlagEmbedding
+    registry import).
+    ``worker_process_init`` fires **after fork** in each child, so the
+    load is local to the child and the first task sees a warm model.
+
+    Why pre-load at all (instead of lazy)
+    -------------------------------------
+    The first embed task getting dispatched to a worker that hasn't
+    loaded yet loses ~60s of the per-task timeout (B0 bench: model
+    import ≈ 30s, first encode ≈ 0.5s). Better to pay once at boot
+    and let the worker own its model state for its lifetime.
+
+    Failure is non-fatal: the worker still comes up; the first task that
+    needs embedding will hit the B3 RuntimeError on missing embedder
+    register a clear log line, and load the model anyway via the lazy
+    path inside ``BgeM3Embedder``. This mirrors the prompt-cache warm-up
+    pattern in ``_on_worker_ready`` above.
+
+    The API process never reaches this signal — it stays light until
+    the first ``embed()`` call (lazy load inside ``BgeM3Embedder``),
+    per [docs/knowledge-base-rag-tech-selection.md §5.5](../docs/knowledge-base-rag-tech-selection.md).
+
+    Note: this handler uses ``logging.getLogger(__name__)`` (stdlib)
+    rather than loguru. The Celery worker process configures stdlib
+    logging, but does NOT pipe loguru to stderr — so loguru messages
+    from this signal would silently disappear. Stdlib logging shows up
+    in the worker's --loglevel output immediately.
+    """
+    import logging
+
+    log = logging.getLogger(__name__)
+
+    try:
+        from app.adapters.knowledge.bge_m3_embedder import BgeM3Embedder
+        from app.adapters.knowledge.embedding_service import EmbeddingService
+        from app.adapters.retrieval.bge_reranker import BgeReranker, set_default as set_default_reranker
+
+        embedder = BgeM3Embedder()
+        # Eagerly trigger the lazy load so the first task sees a warm model.
+        embedder._ensure_model()  # noqa: SLF001 — intentional, it's the warm-up call
+        EmbeddingService.set_default(embedder)
+        log.info(
+            "CraftInk worker[pid=%s]: bge-m3 embedder ready (model=%s, dim=%d)",
+            __import__("os").getpid(),
+            embedder.model_name,
+            embedder.dimension,
+        )
+
+        # Reranker is heavier and only needed for retrieval. We install
+        # the instance but do NOT eagerly load — BgeReranker will
+        # lazy-load on first rerank() call. Saves ~2GB RSS on workers
+        # that only do import tasks (no retrieval). The shared instance
+        # means the lazy load is amortised across tasks.
+        set_default_reranker(BgeReranker())
+        log.info(
+            "CraftInk worker[pid=%s]: bge-reranker registered (lazy load)",
+            __import__("os").getpid(),
+        )
+    except Exception as exc:  # noqa: BLE001 — never block worker boot
+        log.warning(
+            "CraftInk worker[pid=%s]: bge-m3 / bge-reranker pre-load failed: %s — "
+            "models will lazy-load on first use",
+            __import__("os").getpid(),
+            exc,
+            exc_info=True,
+        )

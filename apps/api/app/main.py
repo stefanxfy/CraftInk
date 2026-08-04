@@ -110,6 +110,36 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             exc,
         )
 
+    # Phase B / B5: register the bge-m3 embedder with ``EmbeddingService``.
+    # The worker process does this via ``worker_process_init``; the API
+    # process must do the equivalent here or ``EmbeddingService()`` raises
+    # RuntimeError when an HTTP endpoint lazily instantiates the service
+    # (e.g. ``GET /v1/materials/search`` -> ``SearchMaterialQuery``). We
+    # mirror the worker's try/except shape: failure is non-fatal — the API
+    # can still serve non-search endpoints, and the embedder can lazy-load
+    # on first use via ``BgeM3Embedder._ensure_model()`` if needed later.
+    # ``HF_HUB_OFFLINE=1`` should be set in the API env too when running
+    # with a pre-populated cache (see worker invocation).
+    try:
+        from app.adapters.knowledge.bge_m3_embedder import BgeM3Embedder
+        from app.adapters.knowledge.embedding_service import EmbeddingService
+
+        embedder = BgeM3Embedder()
+        embedder._ensure_model()  # noqa: SLF001 — eager warm so first request is fast
+        EmbeddingService.set_default(embedder)
+        logger.info(
+            "API startup: bge-m3 embedder registered (model=%s, dim=%d)",
+            embedder.model_name,
+            embedder.dimension,
+        )
+    except Exception as exc:  # noqa: BLE001 — embedder init must not block startup
+        logger.warning(
+            "API startup: bge-m3 embedder registration failed (search endpoints "
+            "will lazy-load or 500): %s",
+            exc,
+            exc_info=True,
+        )
+
     try:
         yield
     finally:

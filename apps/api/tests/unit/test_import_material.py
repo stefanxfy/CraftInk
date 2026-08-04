@@ -2,10 +2,11 @@
 
 Uses an in-memory fake repository (Protocol-conforming) and a stub session
 that records `add` / `flush` calls — no SQLAlchemy, no DB. Markdown, Web,
-and Project import paths are exercised end-to-end.
+Project, Code, and PDF import paths are exercised end-to-end.
 """
 from __future__ import annotations
 
+import base64
 import uuid
 
 import pytest
@@ -15,7 +16,12 @@ from app.application.commands.import_material import (
     ImportMaterialHandler,
 )
 from app.domain.knowledge.material import Material, MaterialChunk
-from app.domain.shared.errors import NotFoundError, SecurityError, WebFetchChallengeError
+from app.domain.shared.errors import (
+    NotFoundError,
+    SecurityError,
+    ValidationError,
+    WebFetchChallengeError,
+)
 
 # =====================================================================
 # Fakes
@@ -23,8 +29,19 @@ from app.domain.shared.errors import NotFoundError, SecurityError, WebFetchChall
 
 
 class _FakeSession:
-    """No-op async session — ImportMaterialHandler only calls `flush()` for
-    embeddings, and we accept the swallow-on-failure semantics there."""
+    """No-op async session.
+
+    Phase B (``_persist_embedding``) now requires ``add()`` + ``flush()`` and
+    fails loud on any ORM error — so the fake must accept the embedding
+    insert too. We don't actually persist anything (the test only asserts
+    on ``repo.chunks``), so no-op is fine.
+    """
+
+    def __init__(self) -> None:
+        self.added: list = []
+
+    def add(self, obj) -> None:
+        self.added.append(obj)
 
     async def flush(self) -> None:
         pass
@@ -34,6 +51,10 @@ class _FakeRepo:
     def __init__(self) -> None:
         self.materials: dict[uuid.UUID, Material] = {}
         self.chunks: list[MaterialChunk] = []
+        # Phase B / B6.1: BM25 inverted-index writes per (chunk_id, tokens).
+        # Tests don't assert on the inverted index content — only on the
+        # chunks/embeddings path — so this is just a record-and-forget mock.
+        self.bm25_writes: list[tuple[uuid.UUID, list[str]]] = []
 
     async def add(self, material: Material) -> None:
         self.materials[material.id] = material
@@ -46,6 +67,9 @@ class _FakeRepo:
 
     async def add_chunk(self, chunk: MaterialChunk) -> None:
         self.chunks.append(chunk)
+
+    async def add_bm25_terms(self, chunk_id: uuid.UUID, tokens: list[str]) -> None:
+        self.bm25_writes.append((chunk_id, tokens))
 
 
 # We can't easily inject the fake repo into ImportMaterialHandler because the
@@ -210,6 +234,205 @@ async def test_web_import_with_challenge_marks_failed(session, fake_repo):
 
 
 # =====================================================================
+# Code import (Phase A3 + A5 routing)
+# =====================================================================
+
+
+async def test_code_import_python_produces_per_function_chunks(session, fake_repo):
+    """Source-code payload → ``TreeSitterParser`` → one chunk per
+    top-level function (metadata carries the symbol info the retrieval
+    layer relies on)."""
+    material = Material(name="greeter.py", material_type="MARKDOWN", status="IMPORTING")
+    await fake_repo.add(material)
+
+    handler = ImportMaterialHandler(session)
+    result = await handler.handle(
+        ImportMaterialCommand(
+            material_id=material.id,
+            payload={
+                "kind": "code",
+                "file_path": "src/greeter.py",
+                "content": "def hello(name):\n    return f'hi {name}'\n",
+            },
+        )
+    )
+
+    assert result.status == "READY"
+    assert len(fake_repo.chunks) == 1
+    chunk = fake_repo.chunks[0]
+    assert "hello" in chunk.content_md
+    assert chunk.chunk_metadata["file_path"] == "src/greeter.py"
+    assert chunk.chunk_metadata["language"] == "python"
+    assert chunk.chunk_metadata["symbol_name"] == "hello"
+    assert chunk.chunk_metadata["symbol_kind"] == "function_definition"
+
+
+async def test_code_import_unknown_extension_yields_ready_zero_chunks(
+    session, fake_repo
+):
+    """An unsupported extension is a no-op (TreeSitterParser returns
+    ``[]``). Material still becomes READY so the user gets honest
+    'imported 0 chunks' feedback rather than a confusing failure."""
+    material = Material(name="unknown.xyz", material_type="MARKDOWN", status="IMPORTING")
+    await fake_repo.add(material)
+
+    handler = ImportMaterialHandler(session)
+    result = await handler.handle(
+        ImportMaterialCommand(
+            material_id=material.id,
+            payload={
+                "kind": "code",
+                "file_path": "src/foo.xyz",
+                "content": "irrelevant",
+            },
+        )
+    )
+
+    assert result.status == "READY"
+    assert fake_repo.chunks == []
+
+
+async def test_code_import_multi_function_emits_multiple_chunks(session, fake_repo):
+    src = (
+        "def alpha():\n    return 1\n\n"
+        "def beta():\n    return 2\n\n"
+        "def gamma():\n    return 3\n"
+    )
+    material = Material(name="m.py", material_type="MARKDOWN", status="IMPORTING")
+    await fake_repo.add(material)
+
+    handler = ImportMaterialHandler(session)
+    await handler.handle(
+        ImportMaterialCommand(
+            material_id=material.id,
+            payload={"kind": "code", "file_path": "m.py", "content": src},
+        )
+    )
+
+    assert len(fake_repo.chunks) == 3
+    names = [c.chunk_metadata["symbol_name"] for c in fake_repo.chunks]
+    assert names == ["alpha", "beta", "gamma"]
+    assert [c.ordinal for c in fake_repo.chunks] == [0, 1, 2]
+
+
+# =====================================================================
+# PDF import (Phase A4 + A5 routing)
+# =====================================================================
+
+
+async def test_pdf_import_routes_through_markitdown_then_markdown_parser(
+    session, fake_repo,
+):
+    """PDF bytes → ``MarkitdownParser.convert`` → ``MarkdownParser.parse``.
+    The real chain is tested in ``test_markitdown_parser.py``; here we
+    only need to verify the handler dispatches and binds material_id.
+
+    Inject a fake ``MarkitdownParser`` so the test stays hermetic (no
+    pdfminer parsing)."""
+    from app.adapters.knowledge.markitdown_parser import MarkitdownParser
+
+    class _FakeMarkitdown:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def convert(self, file_bytes: bytes, file_ext: str) -> str:
+            self.calls.append({"ext": file_ext, "n_bytes": len(file_bytes)})
+            # Pretend markitdown extracted a one-section PDF.
+            return "# Extracted Title\n\nFirst paragraph.\n\nSecond paragraph.\n"
+
+    fake_md = _FakeMarkitdown()
+    material = Material(name="doc.pdf", material_type="MARKDOWN", status="IMPORTING")
+    await fake_repo.add(material)
+
+    handler = ImportMaterialHandler(session, markitdown_parser=fake_md)
+    result = await handler.handle(
+        ImportMaterialCommand(
+            material_id=material.id,
+            payload={
+                "kind": "pdf",
+                "file_name": "report.pdf",
+                "content_b64": base64.b64encode(b"%PDF-1.4 fake").decode("ascii"),
+            },
+        )
+    )
+
+    assert result.status == "READY"
+    assert len(fake_md.calls) == 1
+    assert fake_md.calls[0]["ext"] == ".pdf"
+    assert fake_md.calls[0]["n_bytes"] == len(b"%PDF-1.4 fake")
+    # MarkdownParser should have produced ≥ 1 chunk.
+    assert len(fake_repo.chunks) >= 1
+    assert all(c.material_id == material.id for c in fake_repo.chunks)
+
+
+async def test_pdf_import_rejects_missing_content(session, fake_repo):
+    material = Material(name="empty.pdf", material_type="MARKDOWN", status="IMPORTING")
+    await fake_repo.add(material)
+
+    handler = ImportMaterialHandler(session)
+    with pytest.raises(ValidationError):
+        await handler.handle(
+            ImportMaterialCommand(
+                material_id=material.id,
+                payload={"kind": "pdf", "file_name": "empty.pdf"},
+            )
+        )
+    assert fake_repo.materials[material.id].status == "FAILED"
+    assert fake_repo.materials[material.id].import_error["code"] == "VALIDATION_ERROR"
+
+
+async def test_pdf_import_rejects_invalid_base64(session, fake_repo):
+    material = Material(name="bad.pdf", material_type="MARKDOWN", status="IMPORTING")
+    await fake_repo.add(material)
+
+    handler = ImportMaterialHandler(session)
+    with pytest.raises(ValidationError):
+        await handler.handle(
+            ImportMaterialCommand(
+                material_id=material.id,
+                payload={
+                    "kind": "pdf",
+                    "file_name": "bad.pdf",
+                    "content_b64": "###NOT_BASE64###",
+                },
+            )
+        )
+    assert fake_repo.materials[material.id].status == "FAILED"
+
+
+async def test_pdf_import_extension_inferred_from_filename(session, fake_repo):
+    """The ``file_ext`` passed to ``MarkitdownParser.convert`` comes
+    from the filename's suffix (not hardcoded ``.pdf``) so a future
+    DOCX / PPTX expansion can route by extension."""
+    from app.adapters.knowledge.markitdown_parser import MarkitdownParser
+
+    class _FakeMarkitdown:
+        def __init__(self) -> None:
+            self.last_ext: str = ""
+
+        def convert(self, file_bytes: bytes, file_ext: str) -> str:
+            self.last_ext = file_ext
+            return ""
+
+    fake_md = _FakeMarkitdown()
+    material = Material(name="thing", material_type="MARKDOWN", status="IMPORTING")
+    await fake_repo.add(material)
+
+    handler = ImportMaterialHandler(session, markitdown_parser=fake_md)
+    await handler.handle(
+        ImportMaterialCommand(
+            material_id=material.id,
+            payload={
+                "kind": "pdf",
+                "file_name": "report.PDF",  # uppercase ext
+                "content_b64": base64.b64encode(b"x").decode("ascii"),
+            },
+        )
+    )
+    assert fake_md.last_ext == ".pdf"
+
+
+# =====================================================================
 # Project import
 # =====================================================================
 
@@ -267,3 +490,31 @@ async def test_payload_cache_is_set_for_retry(session, fake_repo):
     await handler.handle(ImportMaterialCommand(material_id=material.id, payload=payload))
 
     assert fake_repo.materials[material.id].payload_cache == payload
+
+
+async def test_embedding_failure_marks_material_failed_and_reraises(session, fake_repo):
+    """T1 / 完成定义⑤: an embedder that raises must NOT be silently
+    swallowed — the material flips to FAILED and the exception propagates
+    so the worker boundary sees a real failure (not a silently-dropped
+    chunk). Guards against someone re-adding a ``try/except pass``."""
+    material = Material(name="doc", material_type="MARKDOWN", status="IMPORTING")
+    await fake_repo.add(material)
+
+    class _BoomEmbedder:
+        model_name = "boom"
+        dimension = 1024
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            raise RuntimeError("simulated embedder outage")
+
+    handler = ImportMaterialHandler(session, embedder=_BoomEmbedder())
+    with pytest.raises(RuntimeError, match="simulated embedder outage"):
+        await handler.handle(
+            ImportMaterialCommand(
+                material_id=material.id,
+                payload={"kind": "markdown", "content": "# T\n\nbody text here.\n"},
+            )
+        )
+    stored = fake_repo.materials[material.id]
+    assert stored.status == "FAILED"
+    assert stored.import_error["code"] == "IMPORT_FAILED"

@@ -38,6 +38,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from app.adapters.knowledge.tokenizer import TokenCounter, count_bge_m3_tokens
+from app.adapters.knowledge.tree_sitter_parser import EXTENSION_TO_GRAMMAR, TreeSitterParser
 from app.domain.knowledge.material import MaterialChunk, ProjectExtraction
 from app.domain.shared.errors import SecurityError
 from app.infrastructure.security.zip_guard import ZipSafetyGuard
@@ -121,9 +123,21 @@ class ProjectParser:
         *,
         max_total_bytes: int | None = None,
         max_file_bytes: int | None = None,
+        token_counter: TokenCounter | None = None,
+        tree_sitter_parser: TreeSitterParser | None = None,
     ) -> None:
         self._max_total = max_total_bytes or self.DEFAULT_MAX_TOTAL_BYTES
         self._max_file = max_file_bytes or self.MAX_FILE_BYTES
+        # Production: bge-m3 token counter (lazy-loaded once per process).
+        # Tests: inject a fast ``lambda text: int`` to avoid the HF download.
+        self._token_counter: TokenCounter = token_counter or count_bge_m3_tokens
+        # M8 (2026-08-03): code files inside the ZIP are chunked at
+        # function/class level via tree-sitter (selection doc §2.3 / §3.3),
+        # not wrapped as one file-level Markdown block. Shares the same
+        # token counter so chunk sizes are consistent. Injectable for tests.
+        self._tree_sitter: TreeSitterParser = tree_sitter_parser or TreeSitterParser(
+            token_counter=self._token_counter
+        )
 
     # ------------------------------------------------------------------ public
 
@@ -163,21 +177,27 @@ class ProjectParser:
         *,
         material_id: uuid.UUID,
     ) -> list[MaterialChunk]:
-        """Extract the ZIP and return one MaterialChunk per text file.
+        """Extract the ZIP and return MaterialChunks per text file.
 
-        Each chunk's ``content_md`` is the wrapper block
-        (``## {relpath}\n```{lang}\n{content}\n````) so the path stays
-        searchable inside the chunk text. ``token_count`` is a coarse
-        estimate (``len // 4``) used only for retrieval statistics — it
-        is **not** enforced as a chunk-size cap; the full file content is
-        preserved verbatim.
+        Routing (M8, 2026-08-03 — selection doc §2.3 / §3.3: "文件级包装
+        改为 tree-sitter 函数级切分"):
+          - **Code files** (``.py/.ts/.tsx/.js/.jsx/.go/.rs/.java`` — the
+            ``EXTENSION_TO_GRAMMAR`` keys) → ``TreeSitterParser.parse_file``
+            → one chunk per top-level function / class / export.
+          - **Text / markdown / config** (everything else in ``TEXT_EXT``)
+            → one file-level wrapper chunk, full content preserved — these
+            have no AST worth splitting on.
+
+        Ordinals are renumbered continuously across the whole project so
+        the returned list is dense regardless of how many chunks each
+        file produced.
 
         Raises ``ValueError`` when the archive contains no readable text
         (matches the contract ``ImportMaterialHandler`` expects for
         failed imports).
         """
         chunks: list[MaterialChunk] = []
-        ordinal = 0
+        next_ordinal = 0
 
         with _extracted_tmp(zip_path) as tmp_path:
             for file_path in sorted(_iter_files(tmp_path)):
@@ -185,20 +205,52 @@ class ProjectParser:
                 if rel_content is None:
                     continue
                 rel, content = rel_content
-                block = _format_block(rel, content)
-                chunks.append(
-                    MaterialChunk(
-                        material_id=material_id,
-                        ordinal=ordinal,
-                        content_md=block,
-                        token_count=_estimate_tokens(block),
-                    )
-                )
-                ordinal += 1
+                for chunk in self._chunk_one_file(rel, content, material_id):
+                    chunk.ordinal = next_ordinal
+                    next_ordinal += 1
+                    chunks.append(chunk)
 
         if not chunks:
             raise ValueError("project archive contained no readable text")
         return chunks
+
+    def _chunk_one_file(
+        self,
+        rel: Path,
+        content: str,
+        material_id: uuid.UUID,
+    ) -> list[MaterialChunk]:
+        """Chunk one extracted file. Code extensions → tree-sitter
+        (function/class level); text/markdown → file-level wrapper.
+
+        If tree-sitter returns ``[]`` for a code file (empty / degenerate
+        AST), we fall through to the file-level wrapper so the file is
+        still represented in the KB rather than silently dropped.
+        """
+        if rel.suffix.lower() in EXTENSION_TO_GRAMMAR:
+            ast_chunks = self._tree_sitter.parse_file(
+                file_path=rel,
+                content=content,
+                material_id=material_id,
+            )
+            if ast_chunks:
+                return ast_chunks
+        return [self._file_level_chunk(rel, content, material_id)]
+
+    def _file_level_chunk(
+        self,
+        rel: Path,
+        content: str,
+        material_id: uuid.UUID,
+    ) -> MaterialChunk:
+        """Wrap a whole file as one chunk (text / markdown / fallback)."""
+        block = _format_block(rel, content)
+        return MaterialChunk(
+            material_id=material_id,
+            ordinal=0,  # renumbered by the caller (parse_chunks)
+            content_md=block,
+            token_count=self._token_counter(block),
+        )
 
     # ------------------------------------------------------------------ shared
 
@@ -266,15 +318,6 @@ def _is_excluded(rel_path: Path) -> bool:
 def _format_block(rel_path: Path, content: str) -> str:
     lang = rel_path.suffix.lstrip(".") or ""
     return f"## {rel_path.as_posix()}\n```{lang}\n{content.rstrip()}\n```"
-
-
-def _estimate_tokens(text: str) -> int:
-    """Coarse ``len // 4`` heuristic — same shape as markdown_parser.
-
-    Kept inline so project_parser does not import from markdown_parser;
-    the value is metadata for retrieval stats only, not a cap.
-    """
-    return max(1, len(text) // 4)
 
 
 __all__ = ["ProjectParser", "SecurityError"]

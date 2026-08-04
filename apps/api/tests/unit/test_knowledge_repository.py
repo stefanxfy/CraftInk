@@ -79,6 +79,7 @@ def _fake_chunk_orm(
     row.ordinal = ordinal
     row.content_md = content_md
     row.token_count = token_count
+    row.chunk_metadata = {}
     row.created_at = datetime.now(timezone.utc)
     return row
 
@@ -405,7 +406,7 @@ async def test_search_chunks_by_vector_no_scope_returns_topk():
     session = _FakeSession(execute_results=[[], []])
     repo = MaterialRepositoryImpl(session)
     result = await repo.search_chunks_by_vector(
-        [0.0] * 256, material_ids=None, limit=5
+        [0.0] * 1024, material_ids=None, limit=5
     )
     assert result == []
 
@@ -429,7 +430,7 @@ async def test_search_chunks_by_vector_with_material_ids_does_not_raise():
 
     # Must not raise.
     result = await repo.search_chunks_by_vector(
-        [0.0] * 256, material_ids=[material_a], limit=5
+        [0.0] * 1024, material_ids=[material_a], limit=5
     )
     assert isinstance(result, list)
 
@@ -443,7 +444,7 @@ async def test_search_chunks_by_vector_with_material_ids_joins_material_chunks()
     repo = MaterialRepositoryImpl(session)
 
     await repo.search_chunks_by_vector(
-        [0.0] * 256, material_ids=[material_a], limit=5
+        [0.0] * 1024, material_ids=[material_a], limit=5
     )
 
     # The ANN select was the first execute(); pull its stmt and compile.
