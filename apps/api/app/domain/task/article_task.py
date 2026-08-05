@@ -92,6 +92,18 @@ class ArticleTask(AggregateRoot):
     # system prompt。与 writing_style 平行: draft/reflect/rewrite 每个 actor
     # 的 system prompt 都会拼接。返工/retry 天然继承(随 task 行持久化)。
     writing_guidance: str = ""
+    # Phase C / C6 (migration 0029): retrieval mode for this task.
+    #
+    # True  — default, current behaviour. ``seed_retrieve`` full-fetches
+    #         every selected-material chunk into the first HumanMessage
+    #         and the retrieval runner returns the no-op note. Suitable
+    #         for small/medium scopes where stuffing the corpus is cheap.
+    # False — runner uses ``HybridRetriever`` (dense + BM25 → RRF →
+    #         BgeReranker) on each retrieval_queries tool call. Required
+    #         for R2 (large-project sources) and R3 (topic retrieval
+    #         across a directory). Default True so existing runs are
+    #         bit-identical post-migration.
+    full_inject: bool = True
     created_by: uuid.UUID | None = None
     last_event_at: datetime | None = None
 

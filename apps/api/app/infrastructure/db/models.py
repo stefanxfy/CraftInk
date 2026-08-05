@@ -671,6 +671,15 @@ class ArticleTaskORM(SQLModel, table=True):
     # writing_style 的注入方式。nullable 无 server_default: 空/NULL = 无额外
     # 指引, prompt builder 省略该段; 旧行读回 None → "" 即 no-op。
     writing_guidance: Optional[str] = Field(default=None, sa_column=Column(Text, nullable=True))
+    # Phase C / C6 (migration 0029): when True (default, current behaviour)
+    # ``seed_retrieve`` full-fetches every selected-material chunk into the
+    # first HumanMessage and the retrieval runner returns the no-op note.
+    # When False the runner uses ``HybridRetriever`` (dense + BM25 → RRF →
+    # BgeReranker) to fetch fresh chunks on demand. Selection doc §6.10.
+    full_inject: bool = Field(
+        default=True,
+        sa_column=Column(Boolean, nullable=False, server_default=text("true")),
+    )
     created_by: uuid.UUID = Field(sa_column=Column(UUID(as_uuid=True), nullable=False, index=True))
     created_at: datetime = Field(
         default_factory=_utc_now,

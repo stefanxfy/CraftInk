@@ -31,7 +31,7 @@ MATERIAL_TRANSITIONS = {
     "IMPORTING": frozenset({"READY", "FAILED"}),
     "READY": frozenset({"FAILED", "ARCHIVED", "IMPORTING"}),
     "FAILED": frozenset({"IMPORTING", "ARCHIVED"}),
-    "ARCHIVED": frozenset(),
+    "ARCHIVED": frozenset({"READY"}),  # restored via Material.restore()
 }
 
 
@@ -94,6 +94,26 @@ class Material(AggregateRoot):
 
     def archive(self) -> None:
         self._transition("ARCHIVED")
+
+    def restore(self) -> None:
+        """ARCHIVED → READY.
+
+        Reverses archive(): flips status back to READY without touching
+        chunks/embeddings/bm25_terms (they're preserved on disk), so the
+        next retrieval will surface this material again automatically.
+        No reimport; no retry_count bump.
+
+        Guarded to ARCHIVED only — without this check, the state machine's
+        general rule (e.g. IMPORTING→READY) would let restore() be called
+        from non-archived states, which would mask operator intent ("I want
+        to unarchive this, not just mark it ready").
+        """
+        if self.status != "ARCHIVED":
+            raise IllegalStateTransition(
+                f"restore only allowed on ARCHIVED materials",
+                details={"from": self.status, "to": "READY", "allowed": ["ARCHIVED"]},
+            )
+        self._transition("READY")
 
     def retry_import(self) -> None:
         if self.status != "FAILED":

@@ -52,8 +52,8 @@ from app.application.commands.transfer_article import (
 )
 from app.application.queries.material_search import SearchMaterialQuery
 from app.core.settings import get_settings
-from app.domain.knowledge.material import Directory, Material
-from app.domain.shared.errors import DomainError
+from app.domain.knowledge.material import Directory, Material, MaterialStatus
+from app.domain.shared.errors import DomainError, IllegalStateTransition
 from app.infrastructure.celery.app import celery_app
 from app.infrastructure.db.session import get_session
 from app.infrastructure.security.url_guard import UrlSafetyGuard
@@ -381,9 +381,51 @@ async def archive_material(material_id: uuid.UUID, session: AsyncSession = Depen
     material = await repo.get(material_id)
     if material is None:
         return {"data": None}
-    material.archive()
+    try:
+        material.archive()
+    except IllegalStateTransition as exc:
+        # Bug fix (2026-08-04): archive() previously raised uncaught → 500.
+        # Map to 409 with the state-machine detail so callers can retry.
+        raise HTTPException(status_code=409, detail=str(exc))
     await repo.update(material)
     return {"data": await _material_with_count(session, material)}
+
+
+@router.post("/{material_id}/restore")
+async def restore_material(material_id: uuid.UUID, session: AsyncSession = Depends(get_session)):
+    """ARCHIVED → READY (2026-08-04).
+
+    Reverses archive(). Chunks/embeddings/bm25_terms are preserved on disk,
+    so the next retrieval will surface this material again automatically.
+    No reimport; no retry_count bump.
+    """
+    repo = MaterialRepositoryImpl(session)
+    material = await repo.get(material_id)
+    if material is None:
+        return {"data": None}
+    try:
+        material.restore()
+    except IllegalStateTransition as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    await repo.update(material)
+    return {"data": await _material_with_count(session, material)}
+
+
+@router.delete("/{material_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_material(material_id: uuid.UUID, session: AsyncSession = Depends(get_session)):
+    """物理删除一个素材(2026-08-04)。
+
+    仅允许 ARCHIVED 状态,其他状态 → 409。FK CASCADE 顺序保证:
+    chunks → embeddings + bm25_terms(同事务),然后 material ORM 行。
+    """
+    repo = MaterialRepositoryImpl(session)
+    try:
+        deleted = await repo.delete(material_id, require_status=MaterialStatus.ARCHIVED)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if not deleted:
+        raise HTTPException(status_code=404, detail="material not found")
+    return None
 
 
 @router.post("/{material_id}/move", status_code=status.HTTP_202_ACCEPTED)

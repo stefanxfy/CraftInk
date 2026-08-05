@@ -54,6 +54,7 @@ from app.infrastructure.langgraph.nodes._state import (
     K_RUN_ID,
     K_SCORE_THRESHOLD_PASS,
     K_SELECTED_MATERIAL_IDS,
+    K_FULL_INJECT,
     K_TASK_ID,
     K_TASK_STATUS,
     K_TERMINAL_DECISION,
@@ -303,9 +304,43 @@ async def run_reflection_graph(
     selected = initial_state.get(K_SELECTED_MATERIAL_IDS) or task.selected_material_ids or None
     use_kb = bool(initial_state.get(K_USE_KNOWLEDGE_BASE, task.use_knowledge_base))
     web_enabled = bool(initial_state.get(K_WEB_SEARCH_ENABLED, task.web_search_enabled))
+    # Phase C / C6 — full_inject branch. True (default, legacy behaviour)
+    # → seed_retrieve ships the full corpus and the runner returns the
+    # no-op note. False → seed_retrieve emits a topic-only seed and the
+    # runner uses HybridRetriever to fetch on demand (R2/R3 required).
+    full_inject = bool(initial_state.get(K_FULL_INJECT, task.full_inject))
+
+    # Build the hybrid_retriever ONLY when full_inject=False (C6). For
+    # full_inject=True the runner falls back to the no-op note (selection
+    # doc §6.10) — building a HybridRetriever we'd never call just
+    # costs the bge-m3 + bge-reranker model load.
+    hybrid_retriever = None
+    if not full_inject and use_kb:
+        # Lazy import: the retriever pulls FlagEmbedding + sqlalchemy
+        # which we don't want loaded for full_inject=True runs (they
+        # never reach the retrieval path).
+        from app.adapters.knowledge.bm25_tokeniser import tokenise_for_bm25  # noqa: F401 — eager-loads jieba
+        from app.adapters.knowledge.embedding_service import EmbeddingService
+        from app.adapters.retrieval.bm25_retriever import BM25Retriever
+        from app.adapters.retrieval.bge_reranker import default_reranker
+        from app.adapters.retrieval.dense_retriever import DenseRetriever
+        from app.adapters.retrieval.hybrid_retriever import HybridRetriever
+        from app.adapters.persistence.knowledge_repository import (
+            MaterialRepositoryImpl,
+        )
+
+        embedder = EmbeddingService.default()
+        repo = MaterialRepositoryImpl(session)
+        hybrid_retriever = HybridRetriever(
+            dense=DenseRetriever(session, repo, embedder),
+            bm25=BM25Retriever(repo),
+            reranker=default_reranker(),
+        )
+
     tool_node = build_tool_node(
         session,
         selected_material_ids=list(selected) if selected else None,
+        hybrid_retriever=hybrid_retriever,
         use_knowledge_base=use_kb,
         web_search_enabled=web_enabled,
     )
@@ -325,6 +360,7 @@ async def run_reflection_graph(
             state.setdefault(K_TOPIC, "")
             state.setdefault(K_USE_KNOWLEDGE_BASE, True)
             state.setdefault(K_WEB_SEARCH_ENABLED, False)
+            state.setdefault(K_FULL_INJECT, True)
             state.setdefault(K_MAX_REFLECTION_ROUNDS, 5)
             state.setdefault(K_SCORE_THRESHOLD_PASS, 90)
             state.setdefault(K_ROUND_INDEX, 1)

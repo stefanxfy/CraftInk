@@ -881,6 +881,35 @@ export function useArchiveMaterial() {
   });
 }
 
+export function useRestoreMaterial() {
+  // ARCHIVED → READY (2026-08-04). Reverse of archive(); chunks/embeddings
+  // are preserved on disk so retrieval surfaces this material again on next run.
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (materialId: string) =>
+      apiPost<MaterialDto>(`/materials/${materialId}/restore`),
+    onSuccess: (_data, materialId) => {
+      qc.invalidateQueries({ queryKey: ['materials'] });
+      qc.invalidateQueries({ queryKey: KEYS.materialDetail(materialId) });
+    },
+  });
+}
+
+export function useDeleteMaterial() {
+  // Physical delete (2026-08-04). 204 No Content on success — apiDelete falls
+  // back to {} for empty bodies. Caller is responsible for navigating away
+  // (e.g. router.push('/knowledge')) since the detail query will 404 after.
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (materialId: string) =>
+      apiDelete<void>(`/materials/${materialId}`),
+    onSuccess: (_data, materialId) => {
+      qc.invalidateQueries({ queryKey: ['materials'] });
+      qc.removeQueries({ queryKey: KEYS.materialDetail(materialId) });
+    },
+  });
+}
+
 export function useRetryMaterial() {
   const qc = useQueryClient();
   return useMutation({

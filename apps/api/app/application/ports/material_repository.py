@@ -18,6 +18,18 @@ class RetrievedChunk:
     dataclasses via ``EXT_CONSTRUCTOR_KW_ARGS``) and reconstruct it on
     resume. A plain class raised
     ``TypeError: Type is not msgpack serializable: RetrievedChunk``.
+
+    Score fields are populated by the retriever pipeline and survive the
+    same msgpack round-trip (defaults kick in for older payloads):
+
+    - ``distance`` — cosine distance for ANN (``None`` for keyword-only).
+    - ``bm25_score`` — raw BM25 score from ``search_bm25`` (``None`` if
+      the chunk was recalled via ANN-only). Phase C / C2.
+    - ``rrf_score`` — Reciprocal Rank Fusion score across the dense +
+      BM25 rankings. ``0.0`` until ``rrf_fuse`` (C3) runs. Cumulative:
+      the RRF pipeline uses ``dataclasses.replace`` to overwrite this
+      with the fused score; downstream ``rerank`` then overwrites it
+      again with the BgeReranker score.
     """
 
     chunk_id: uuid.UUID
@@ -25,6 +37,9 @@ class RetrievedChunk:
     ordinal: int
     content_md: str
     distance: float | None = None  # cosine distance for ANN; None for keyword
+    bm25_score: float | None = None  # raw BM25 score; None for ANN-only
+    rrf_score: float = 0.0  # RRF fused score; 0.0 until rrf_fuse runs
+    rerank_score: float | None = None  # BgeReranker score; None pre-rerank
 
 
 class MaterialRepository(Protocol):

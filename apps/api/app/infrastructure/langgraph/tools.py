@@ -1,28 +1,35 @@
-"""LangGraph retrieval tool — KB placeholder + real web search.
+"""LangGraph retrieval tool — real hybrid retrieval + real web search.
 
-KB path: the per-actor retrieval runner returns a fixed placeholder because
-``seed_retrieve`` already full-fetches every selected-material chunk into the
-first HumanMessage (re-ranking them with a weak embedder only dropped chunks
-the user wanted).
+Phase C / C5: the previous KB path returned a fixed placeholder because
+``seed_retrieve`` already full-fetches every selected-material chunk into
+the first HumanMessage. Phase C introduces *hybrid retrieval* (C1–C4):
+``HybridRetriever.recall_and_fuse`` runs the dense + BM25 recall pipeline
+and ``HybridRetriever.rerank`` re-orders the candidates with the
+BgeReranker. The retrieval runner is now the tool the LLM actually calls
+when it wants fresh chunk content for an emitted query (selection doc
+§6.5 — the LLM's emitted queries are the rerank seed, not a "kill the
+LLM's curiosity" hint).
 
-Web search path (``web_search_enabled=True``): when the actor emits
-``retrieval_queries`` the runner runs REAL searches via the
-``WebSearchOrchestrator`` (failover across configured providers — Bocha /
-Tavily / ...) and returns the hits as a ``<web>``-bounded block. That block
-becomes a ToolMessage in the messages channel, so the NEXT actor (reflect /
-rewrite) reads the search results and improves on them — the reflexion
-pattern (see examples/codes/react-agent-reflexion: draft → execute_tools →
-revise). Search never blocks the write: provider-load / search failures
-degrade to a note (or empty), never an exception.
+The web search path is unchanged: when ``web_enabled`` the runner runs
+REAL searches via the orchestrator and returns hits as a ``<web>``-bounded
+block. The KB path and the web path are independent and may both fire on
+the same call — the blocks are joined with a blank line.
 
-The ToolNode + runner remain required because LangGraph needs every actor
-``tool_call`` answered by a ``ToolMessage`` (strict providers reject the next
-turn otherwise).
+The ToolNode + runner remain required because LangGraph needs every
+actor ``tool_call`` answered by a ``ToolMessage`` (strict providers
+reject the next turn otherwise).
+
+Phase C / C6 note: when ``full_inject=True`` on an ArticleTask, the
+``seed_retrieve`` node already shipped the full selected-material chunks
+into the first HumanMessage. The state_graph wires a ``hybrid_retriever``
+built on the per-request session + scope only when ``full_inject=False``
+(selection doc §6.10). With no hybrid_retriever, the runner falls back
+to a "no-op" note that mirrors the old placeholder behaviour — but
+that's now C6's job, not the runner's.
 """
 from __future__ import annotations
 
 import logging
-import uuid
 from typing import Any
 
 from langchain_core.tools import StructuredTool
@@ -30,9 +37,10 @@ from langgraph.prebuilt import ToolNode
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.adapters.knowledge.embedding_service import EmbeddingService
-from app.adapters.persistence.knowledge_repository import MaterialRepositoryImpl  # noqa: F401 — kept for caller-signature compat + future rollback
+from app.adapters.retrieval.hybrid_retriever import HybridRetriever
+from app.adapters.retrieval.scope_filter import ScopeFilter
 from app.adapters.websearch.error_translate import WebSearchError
+from app.application.ports.material_repository import RetrievedChunk
 from app.core.settings import get_settings
 from app.infrastructure.langgraph.schemas import (
     CritiqueDraft,
@@ -43,11 +51,11 @@ from app.infrastructure.langgraph.schemas import (
 logger = logging.getLogger(__name__)
 
 
-# KB placeholder — returned when the model emitted queries AND the KB is in
-# use. Tells the model the full corpus is already in the first HumanMessage
-# (seeded by seed_retrieve), so it should not expect fresh retrieval results
-# and should not re-issue the same queries (which would just burn budget).
-_PLACEHOLDER_NOTE = (
+# No-op note returned when the runner is invoked but no hybrid_retriever
+# is wired (the full_inject path — see module docstring + C6). Tells the
+# LLM that the full corpus is already in the first HumanMessage and
+# further retrieval would just burn budget.
+_NO_RETRIEVER_NOTE = (
     "本次写作范围内的全部素材已在首条消息中完整提供，无需重复检索。"
     "请直接基于已有素材继续。"
 )
@@ -122,41 +130,149 @@ async def _run_web_search(session: Any, queries: list[str]) -> str:
     return f"<web>\n{note}\n{body}\n</web>"
 
 
-def _make_retrieval_runner(use_kb: bool, web_enabled: bool, session: Any):
+# ---------------------------------------------------------------------------
+# Format helpers — the runner returns a tool-message string. The hybrid
+# pipeline produces ``RetrievedChunk`` instances which we serialise into
+# a markdown block the next actor can consume (selection doc §6.5).
+# ---------------------------------------------------------------------------
+
+
+def _format_retrieved_chunks(
+    chunks: list[RetrievedChunk],
+    *,
+    query: str,
+) -> str:
+    """Format the reranked chunks as a ``<kb>``-bounded markdown block.
+
+    Mirrors the seed_retrieve human-message format so the LLM doesn't
+    have to learn a new shape between full-inject and hybrid paths.
+    """
+    if not chunks:
+        return (
+            f"[混合检索] 关键词:{query}\n"
+            "（未召回到匹配素材；请基于已有素材继续，必要时考虑补充素材。）"
+        )
+    lines: list[str] = [f"[混合检索] 关键词:{query}（共 {len(chunks)} 条）"]
+    for i, c in enumerate(chunks, 1):
+        # chunk.content_md is the passage text; we surface ordinal for the
+        # reviewer's reference (chunk_id is opaque to the LLM).
+        score = c.rerank_score if c.rerank_score is not None else c.rrf_score
+        score_str = f"score={score:.4f}" if score is not None else ""
+        lines.append(
+            f"  {i}. [{c.material_id}] ord={c.ordinal} {score_str}\n"
+            f"     {c.content_md}"
+        )
+    return "<kb>\n" + "\n".join(lines) + "\n</kb>"
+
+
+# ---------------------------------------------------------------------------
+# Retrieval runner — the async function the StructuredTool wraps.
+# ---------------------------------------------------------------------------
+
+
+def _make_retrieval_runner(
+    selected_material_ids: list[Any] | None,
+    hybrid_retriever: HybridRetriever | None,
+    *,
+    use_kb: bool = True,
+    web_enabled: bool = False,
+    session: Any = None,
+):
     """Build the async runner a StructuredTool wraps.
 
-    KB path: placeholder (full corpus seeded by seed_retrieve). Web path: real
-    search via ``_run_web_search``; the ``<web>`` block lands in the messages
-    channel as a ToolMessage so the next actor (reflect/rewrite) consumes it.
+    Args:
+        selected_material_ids: scope of the per-run retrieval. ``None``
+            ⇒ ``ScopeFilter(material_ids=None)`` (strict-empty per R2 —
+            the repo's SQL will dispatch to whole-corpus or zero-row
+            based on the dataclass semantics).
+        hybrid_retriever: the orchestrator built by the state_graph from
+            the per-request session + scope. ``None`` ⇒ the full_inject
+            path (C6); the runner returns the no-op note. The retriever
+            already owns its embedder internally — no separate ``embedder``
+            kwarg is accepted here (C9 dead-code cleanup: the previous
+            signature compat parameter was unused by every caller).
+        use_kb: KB on/off (defaults True). When False, the runner
+            never invokes hybrid retrieval, even if a retriever is
+            wired (search remains useful, KB retrieval is not).
+        web_enabled: when True, web-search block is appended to the
+            KB result (or returned alone when use_kb is False).
+        session: the per-request AsyncSession — used by the web-search
+            sub-routine (the hybrid retriever holds its own session
+            reference, so this session is web-only).
     """
 
     async def _run(retrieval_queries: list[str], **_kwargs: Any) -> str:
+        # Defensive: skip whitespace-only entries (legacy test pins this).
         queries = [
             q for q in (retrieval_queries or [])
             if isinstance(q, str) and q.strip()
         ]
+
         blocks: list[str] = []
+
         if queries and use_kb:
-            logger.debug(
-                "retrieval runner: %d queries emitted, returning KB placeholder "
-                "(full scope already seeded by seed_retrieve)",
-                len(queries),
-            )
-            blocks.append(_PLACEHOLDER_NOTE)
+            if hybrid_retriever is None:
+                # C6 full_inject path — corpus is already in the first
+                # HumanMessage, no fresh retrieval is needed.
+                logger.debug(
+                    "retrieval runner: %d queries emitted, but hybrid_retriever "
+                    "is None (full_inject path) — returning no-op note",
+                    len(queries),
+                )
+                blocks.append(_NO_RETRIEVER_NOTE)
+            else:
+                # Hybrid path — RRF over dense + BM25, then rerank with
+                # the *original* (first) query only (selection doc §6.5).
+                scope = ScopeFilter(
+                    material_ids=tuple(selected_material_ids)
+                    if selected_material_ids
+                    else None
+                )
+                try:
+                    pool = await hybrid_retriever.recall_and_fuse(
+                        queries, scope, pool_top_n=50,
+                    )
+                except Exception as exc:  # noqa: BLE001 — never block the write
+                    logger.warning(
+                        "retrieval runner: hybrid recall_and_fuse failed (%s); "
+                        "returning empty KB block",
+                        exc,
+                    )
+                    blocks.append(
+                        "[混合检索] 召回失败（详见日志）；请基于已有素材继续。"
+                    )
+                else:
+                    # ``HybridRetriever.rerank`` is `async def` (kept async
+                    # for interface consistency even though the underlying
+                    # BgeReranker.compute_scores is a sync torch forward) —
+                    # MUST await, else ``reranked`` is a coroutine and
+                    # ``_format_retrieved_chunks`` raises TypeError on len().
+                    reranked = await hybrid_retriever.rerank(
+                        queries[0], pool, top_k=10,
+                    )
+                    # Use queries[0] as the "primary" anchor for the
+                    # block heading — the reranker scored everything
+                    # against that one query, so it's the semantic
+                    # centre of the result.
+                    blocks.append(
+                        _format_retrieved_chunks(reranked, query=queries[0])
+                    )
+
         if web_enabled and queries:
             web_block = await _run_web_search(session, queries)
             if web_block:
                 blocks.append(web_block)
+
         return "\n\n".join(b for b in blocks if b)
 
     return _run
 
 
 def build_tool_node(
-    session: AsyncSession,  # noqa: ARG001 — used by the runner (web search), kept in signature for callers
+    session: AsyncSession,
     *,
-    embedder: EmbeddingService | None = None,  # noqa: ARG001 — unused now
-    selected_material_ids: list[uuid.UUID] | None = None,  # noqa: ARG001 — unused now
+    selected_material_ids: list[Any] | None = None,
+    hybrid_retriever: HybridRetriever | None = None,
     use_knowledge_base: bool = True,
     web_search_enabled: bool = False,
 ) -> ToolNode:
@@ -164,27 +280,48 @@ def build_tool_node(
 
     Registers one tool under each actor-schema name so the model's
     ``DraftArticle`` / ``CritiqueDraft`` / ``RewriteArticle`` tool-calls are
-    dispatched to the same runner. The runner returns the KB placeholder (full
-    corpus already seeded) plus, when web search is enabled, real search hits
-    as a ``<web>`` block — both flow back as a ToolMessage for the next actor.
+    dispatched to the same runner. The runner returns a real KB block
+    (hybrid retrieval + rerank) when ``hybrid_retriever`` is wired, the
+    no-op full-inject note otherwise, plus the ``<web>`` block when
+    web search is enabled. All blocks flow back as a ToolMessage for
+    the next actor.
+
+    Note: the previous ``embedder`` kwarg was removed in C9 (Phase C
+    dead-code cleanup) — the hybrid retriever owns its own embedder;
+    no caller was actually passing one.
     """
-    runner = _make_retrieval_runner(use_knowledge_base, web_search_enabled, session)
+    runner = _make_retrieval_runner(
+        selected_material_ids,
+        hybrid_retriever,
+        use_kb=use_knowledge_base,
+        web_enabled=web_search_enabled,
+        session=session,
+    )
     tools = [
         StructuredTool(
             name=DraftArticle.__name__,
-            description="Acknowledge the draft's retrieval queries (KB seeded; web hits returned when enabled).",
+            description=(
+                "Run hybrid retrieval + rerank against the task's KB scope, "
+                "returning a fresh chunk block for the LLM to consume."
+            ),
             coroutine=runner,
             args_schema=_RetrievalArgs,
         ),
         StructuredTool(
             name=CritiqueDraft.__name__,
-            description="Acknowledge the critique's retrieval queries (KB seeded; web hits returned when enabled).",
+            description=(
+                "Run hybrid retrieval + rerank against the task's KB scope "
+                "(critique path)."
+            ),
             coroutine=runner,
             args_schema=_RetrievalArgs,
         ),
         StructuredTool(
             name=RewriteArticle.__name__,
-            description="Acknowledge the rewrite's retrieval queries (KB seeded; web hits returned when enabled).",
+            description=(
+                "Run hybrid retrieval + rerank against the task's KB scope "
+                "(rewrite path)."
+            ),
             coroutine=runner,
             args_schema=_RetrievalArgs,
         ),
@@ -192,4 +329,9 @@ def build_tool_node(
     return ToolNode(tools)
 
 
-__all__ = ["build_tool_node"]
+__all__ = [
+    "build_tool_node",
+    "_make_retrieval_runner",
+    "_NO_RETRIEVER_NOTE",
+    "_format_retrieved_chunks",
+]

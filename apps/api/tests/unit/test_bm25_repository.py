@@ -80,13 +80,38 @@ async def _seed_chunk(
     content: str,
     ordinal: int,
     token_count: int,
+    material_status: str = "READY",
 ) -> uuid.UUID:
-    """Insert a minimal ``material_chunks`` row (FK target for bm25_terms)
-    and return its id. We bypass the repo's ``add_chunk`` because we need
-    arbitrary token_count for the BM25 average-length stat."""
+    """Insert a minimal ``materials`` + ``material_chunks`` row pair
+    (FK target for bm25_terms) and return the chunk id. We bypass the
+    repo's ``add``/``add_chunk`` because we need arbitrary token_count
+    for the BM25 average-length stat.
+
+    Production ``search_bm25`` JOINs ``bm25_terms → material_chunks →
+    materials`` and filters by ``materials.status != ARCHIVED`` (R-archive,
+    mirrors the dense path). So the fixture must seed a matching
+    ``materials`` row, otherwise the JOIN yields 0 hits — see the regression
+    that surfaced when the archive filter was added: tests that only
+    seeded ``material_chunks`` silently started returning ``[]`` because
+    the new JOIN had no parent row to land on.
+    """
     from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-    from app.infrastructure.db.models import MaterialChunkORM
+    from app.infrastructure.db.models import MaterialChunkORM, MaterialORM
+
+    mat_stmt = sqlite_insert(MaterialORM).values(
+        id=material_id,
+        name=f"test-material-{material_id}",
+        material_type="text",
+        directory_id=None,
+        status=material_status,
+        tags=[],
+        source_task_id=None,
+        import_error=None,
+        retry_count=0,
+        payload_cache=None,
+    ).on_conflict_do_nothing(index_elements=["id"])
+    await session.execute(mat_stmt)
 
     chunk_id = uuid.uuid4()
     # SQLite doesn't expose ``UUID(as_uuid=True)`` as a primary-key native
@@ -239,8 +264,16 @@ async def test_search_bm25_returns_chunk_with_score(session):
     assert chunk_ids == {chunk1, chunk2}
     for rc in out:
         assert rc.material_id == material_id
-        # BM25 score → distance proxy (1 / (1 + score)). High score ⇒ small distance.
-        assert 0.0 < rc.distance <= 1.0
+        # BM25 score lives in ``bm25_score`` (its semantic home) — NOT in
+        # ``distance``, which is reserved for cosine distance from the dense
+        # ANN path. Previously we stuffed BM25 into ``distance`` as
+        # ``1/(1+score)`` to give the RRF fusion a positive value, but that
+        # broke per-path stats: ``_summarise_stats`` could not tell BM25-only
+        # chunks apart from dense-only ones because both had ``distance``
+        # set → ``bm25_recall_count`` silently reported 0.
+        assert rc.bm25_score is not None
+        assert rc.bm25_score > 0.0
+        assert rc.distance is None  # cosine distance is a dense-only concept
 
 
 async def test_search_bm25_excludes_rare_words_with_df_lt_2(session):

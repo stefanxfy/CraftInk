@@ -663,6 +663,17 @@ def rerank(query: str, chunk_texts: list[str]) -> list[float]:
 
 **资源占用**:~2 GB 内存,推理 ~100ms/对,CPU 即可。
 
+**依赖约束(2026-08-04 真实 e2e 暴露,新增)**:
+
+> ⚠️ **`FlagEmbedding==1.4.0` 在内部调用 `tokenizer.prepare_for_model(...)`(XLMRobertaTokenizer 上的方法),transformers 5.x 已删除此方法**。一旦 pyproject 把 transformers 升到 5.x,`FlagReranker.compute_score` 直接 `AttributeError`;若上层走 `HybridRetriever.rerank` 的 R5 fail-soft 降级(§6.6),**rerank 会被静默吞掉**,而 `used_rerank=True` 还在撒谎,持续数周不被发现。
+
+故:
+
+- `pyproject.toml` pin **`transformers>=4.46,<5`**,注释说明 FlagEmbedding 兼容性;
+- **任何生产路径升级 transformers 前必须**用 `_diag_rerank.py` 真验 `BgeReranker.compute_scores(...)` 不抛 `AttributeError`;
+- 项目自身唯一直接 transformers 用法是 `app/adapters/knowledge/tokenizer.py` 的 `AutoTokenizer.from_pretrained + .encode`(API 自 3.x 起稳定),4.x 不影响业务代码;
+- 等 FlagEmbedding 发 transformers-5.x 兼容版本后再放开 pin(届时重跑 §9.5 验收)。
+
 ### 5.3 LLM 推理:不变
 
 LLM 推理**不在本文档范围**,继续走:
@@ -804,6 +815,8 @@ worker 越多 sidecar 越省;且 worker 可快速扩缩容(不背模型)。
 
 **实现**:
 
+> **⚠️ 实装状态(2026-08-05)**:下方代码为**设计草案,未实装**。`query_reformulator.py` 当前**不存在**——MultiQuery / ConversationalRewrite 推迟到 R3(主题检索)/ R4(对话问答)开发时实装(见 §6.9.1;R3/R4 入口尚未开发,R2 当前主用不靠 query 检索)。新人**勿按此 import**,会 `ModuleNotFoundError`。详见 `docs/phase-c-glm-audit_20260804.md` §4.1。
+
 ```python
 # apps/api/app/adapters/retrieval/query_reformulator.py
 class MultiQueryReformulator:
@@ -861,6 +874,25 @@ LIMIT 50;
 -- sparse 召回本阶段不启用;BM25 召回类似,JOIN 时加 scope 条件
 ```
 
+**Archived 素材排除(R-archive,2026-08-04)** ⚠️
+
+`Material.status = 'ARCHIVED'` 的素材在两条召回 SQL 上**统一被排除**(dense + BM25),与 re-import 任务早已排除 archived 一致。状态机把 ARCHIVED 设为终态(`app/domain/knowledge/material.py::MATERIAL_TRANSITIONS` 无出向迁移),用户归档即表达"我不想再看到这条素材被自动处理"——retrieval 路径必须兑现这条产品意图,否则归档形同虚设。
+
+**实施**(见 `apps/api/app/adapters/persistence/knowledge_repository.py`):
+
+```sql
+-- dense 召回(d 在 JOIN material_chunks 之后再 JOIN materials)
+JOIN material m ON m.id = c.material_id
+WHERE m.status != 'ARCHIVED'                -- 新增
+ORDER BY distance LIMIT 50;
+
+-- BM25 召回:同样 JOIN materials 并 WHERE 过滤
+```
+
+**可逆性**:把 `status` 改回 `READY` 后下次查询自动召回,**无需重建 HNSW 索引或 embeddings**(数据本身未动)。
+
+**可观测性**:HTTP 接口的 `stats.archived_materials_in_scope` 字段返回当前 scope 内 archived 素材数量(单条 cheap `COUNT(*)`),给运维一个"归档过滤管线是否活着"的探针——若 archived 数 > 0 但召回结果仍包含该素材的 chunk,说明 SQL 过滤漏了。设计参考 §6.6 silent-degrade 契约:不静默吞掉过滤,显式上报。
+
 > **⚠️ 审查修订(P4):pgvector HNSW + WHERE 过滤的召回率陷阱(必须处理)**
 > 上述 SQL 带 `WHERE material_id IN (...)` 过滤时,HNSW 索引行为微妙,是 pgvector filtered search 的头号坑:
 > - **scope 很小**(用户只选 1 个素材,几十个 chunk)时,planner 可能放弃 HNSW 改走顺序扫描——这反而更快更准,**不要强制走索引**;
@@ -874,6 +906,8 @@ LIMIT 50;
 > 4. 中大 scope 启用 `SET LOCAL hnsw.iterative_scan = strict_order`(pgvector 0.7+)。
 >
 > 这套调优必须写进 `dense_retriever.py`,否则 scope 检索(你的 R2/R3/R4 核心场景)召回率不稳定。
+>
+> **实装状态(2026-08-05,GLM 审查 + 修复)**:第 2 条(`ef_search=100`)早已实装;第 4 条(`iterative_scan=strict_order`)已加([`dense_retriever.py:189`](apps/api/app/adapters/retrieval/dense_retriever.py#L189))+ 单测;第 1 条版本断言省略(项目锁 pgvector 0.8.5≥0.7);第 3 条小-scope 顺序扫描是 planner 自动行为(见 §6.3.1),非代码项。**但效果未经实测**——当前 corpus 仅 298 chunks 全走顺序扫描,HNSW 未被使用,iterative_scan 空跑;要等 corpus 长到几千(planner 自动切 HNSW)+ 跑 §6.11 eval(recall@10)实测后,才能确认召回质量并校准参数(strict_order 值 / 是否补 ANALYZE 加固)。详见 `docs/phase-c-glm-audit_20260804.md` §3.1 F3。
 
 #### 6.3.1 HNSW 什么时候不走索引(审查补充)
 
@@ -903,6 +937,8 @@ pgvector planner 在以下情况**主动放弃** HNSW:
 > **query 编码次数**:仅 dense 需 forward。3 个 MultiQuery 变体 = 3 次 forward(CPU ~300ms/次 → ~0.9s)。
 
 **并行执行**:用 `asyncio.gather` 同时跑两路召回(dense + BM25);Celery 任务里用 `concurrent.futures.ThreadPoolExecutor`。dense 的 query embedding 编码一次即可。
+
+> **⚠️ 实施约束(2026-08-05,GLM 审查实测澄清)**:上面「同时跑两路」在当前共享 `AsyncSession` 架构下**不可行**——dense 和 bm25 复用同一个 session([state_graph.py:332-338](apps/api/app/infrastructure/langgraph/state_graph.py#L332-L338)),SQLAlchemy `AsyncSession` 单 connection **不支持并发** `execute()`,实测并发直接 `IllegalStateChangeError`。故实装是**两次串行 `asyncio.gather`**(先全 dense 后全 bm25,见 [hybrid_retriever.py:167-174](apps/api/app/adapters/retrieval/hybrid_retriever.py#L167-L174)),这是约束下的正确写法,不是疏漏。真并行须给两路独立 session(架构改造:多开 session + 多借 connection + 重理事务边界),收益仅 ~50ms(bm25 时间;dense 300ms embed 才是瓶颈),成本 > 收益,不做。详见 `docs/phase-c-glm-audit_20260804.md` §3.3。
 
 ### 6.5 ④ RRF 融合
 
@@ -937,6 +973,179 @@ def rerank_top_k(query: str, candidates: list[Chunk], top_k: int = 10) -> list[C
     return [c for c, _ in ranked[:top_k]]
 ```
 
+**Silent degrade 契约(P19,2026-08-04 真实 e2e 暴露,新增)** ⚠️
+
+`HybridRetriever.rerank` 的 R5 降级路径(无 reranker / `compute_scores` raise / 长度 mismatch)**统一降级为返回 `candidates[:top_k]`**(即 RRF 顺序),**不写 `rerank_score`**。这在生产环境是致命的:上层只看 `used_rerank=True` 就以为真精排了,实际拿到的是 RRF 顺序 —— **rerank 失败被静默吞掉,持续数周不被发现**。
+
+第一次真 e2e(`scripts/e2e_phase_c_real.py`)抓到的就是这条:transformers 5.x → `XLMRobertaTokenizer.prepare_for_model` AttributeError → R5 降级 → 响应里 `used_rerank=true` 但 `rerank_score=null` 且无重排。
+
+**硬契约(必读)**:
+
+1. **生产路径不依赖"rerank 是否降级"做决策**,只看每条 chunk 的 `rerank_score` 是否非 null;
+2. 对外 HTTP 接口(参考 `POST /v1/retrieval/search`)必须从"rerank_score 实际填充"派生 `used_rerank`,**不再用"调用过 rerank 函数"作为真值依据**:
+   ```python
+   used_rerank = bool(ranked) and any(
+       c.rerank_score is not None for c in ranked
+   )
+   ```
+3. **fake/mock 单测完全掩盖这条**:`session.execute` 是 AsyncMock 不跑真 SQL,`compute_scores` 路径从不触达 FlagEmbedding。**只有真实 HTTP + 真 FlagEmbedding + 真 chunk 走完才暴露**(memory `real-entry-e2e-testing`)。
+
+**rerank 阶段代码改动后必做**:
+
+- 在 `scripts/e2e_phase_c_real.py` 跑 `rerank reorders candidates` 用例,断言 `off=[...] vs on=[...]` 不同(真排了)+ top rerank_score 非 null;
+- 不能只靠 `tests/unit/test_hybrid_retriever.py::test_rerank_*`(用 `_FlagRerankerLike` fake,不验真模型)。
+
+> 同模式(R-archive):archived 素材的 SQL 过滤也属于"不静默吞掉"——`stats.archived_materials_in_scope` 显式返回过滤掉的素材数。详见 §6.3。
+
+#### 6.6.1 已知边界:multi-query 异质意图(`queries[N>1]` 且语义不重合)rerank 退化为单 topic
+
+**用户发现 (2026-08-04, 集成 e2e 直测):**
+
+HTTP endpoint `POST /v1/retrieval/search` 接受 `queries: list[str]`。当用户传入**异质 multi-query**(两个完全不同的 topic)时,rerank 后 top-k 全是 `queries[0]` 的内容,后面的 topic 完全消失。
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/v1/retrieval/search \
+  -H 'Content-Type: application/json' \
+  -d '{"queries":["WebSocket 握手过程","ZooKeeper 集群选举"]}'
+# → top-5: 5/5 全是 WebSocket,0/5 命中 ZK
+# 期望:WS + ZK 混合
+```
+
+**根因**:[apps/api/app/adapters/http/routes/retrieval.py:231](apps/api/app/adapters/http/routes/retrieval.py#L231) rerank 阶段用 `body.queries[0]` 算相关性 → bge-reranker 用 `"WebSocket 握手过程"` 给 pool 里 113 个 chunk(其中 ZK ~50,WS ~50)打分 → ZK chunk 得分 < 0.5,WS 得分 2.6-4.8 → sort desc 后 top-k 全 WS。
+
+**为什么当前是设计取舍而非 bug**:本方案假设 `retrieval_queries` 是**同义变体**(GLM 改写的 paraphrase of the same intent),rerank 用原始 query 一次精排 → 50 pair ≈ 5s,而不是 3 变体 × 50 = 150 pair ≈ 15s。**actor 业务流产生的 `retrieval_queries` 通常就是同义变体,正常业务流碰不到这个问题**。
+
+**复现 + 旁证脚本**:
+
+```bash
+# 1. 复现 — 异质 multi-query 时 rerank 退化为单 topic
+curl -s -X POST http://127.0.0.1:8000/v1/retrieval/search \
+  -H 'Content-Type: application/json' \
+  -d '{"queries":["WebSocket 握手过程","ZooKeeper 集群选举"]}' \
+  | jq '.data.chunks[].content_md' | head -3
+# 期望:WS + ZK 混合,实际:5/5 WS
+
+# 2. 旁证 — pool 里 ZK 都有,rerank 阶段才丢
+curl -s -X POST http://127.0.0.1:8000/v1/retrieval/search \
+  -H 'Content-Type: application/json' \
+  -d '{"queries":["WebSocket 握手过程","ZooKeeper 集群选举"],"use_rerank":false}' \
+  | jq '.data.chunks[].content_md' | head -10
+# 看到 ZK 出现在 pool 中(5 ZK + 4 WS + 1 模糊)
+```
+
+**待决策问题**:actor 的 `retrieval_queries` 实际是同义变体,还是可能异质?这决定下面三个方案哪个合适:
+
+| 方案 | 偏离 §6.6 精神? | 做法 | 何时合适 |
+|---|---|---|---|
+| **A. 文档化限制** | ❌ 不偏离 | API doc 注明 multi-query 仅支持同义扩展;异质 query 调 `/search` 多次 | 异质 query 是边缘用例 |
+| **B. 每 query 独立 rerank + round-robin 合并** | ⚠️ 偏离精神 | 每个 query 独立 rerank 取 top_k,再 round-robin merge | actor 可能产生异质 retrieval_queries |
+| **C. 拆分 API** | ❌ 不偏离 | 新增 `topic_queries` 字段区分 multi-intent;`queries` 保持 MultiQuery 语义 | 长期方案,语义最清晰 |
+
+**方案 B 的隐性代价**:N 倍 rerank cost(N=2 → 10s,N=3 → 15s),伪装 multi-intent 成 multi-query 会产生语义 debt,新增异质查询时还要重新评估。
+
+**决策状态**:⏸ **不在本轮决策,等业务明确 multi-query 真实语义边界后再回来选方案**(详见 memory `craftink-multi-query-intent-collapse`)。
+
+#### 6.6.2 已知边界:rerank 凑 top_k 但 rerank_score 为负的 chunk 仍被返回(padding regression)
+
+**用户发现 (2026-08-04, 集成 e2e 调参测试):**
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/v1/retrieval/search \
+  -H 'Content-Type: application/json' \
+  -d '{"queries":["条件边 conditional edge"],"top_k":10,"pool_top_n":200}'
+# top-9: 9 个 LangGraph 教程的 conditional edge 内容,教科书答案
+# rank 10: chunk 来自 Sandbox 教程(material 7147d835),主题完全无关
+# rank 10.rerank_score = -3.34,reranker 明确判负,仍被返回
+```
+
+**现象**:当 `pool_top_n` 调大(如 200,bge-reranker 时延 19s)且 positive 召回稀疏时,rerank 必须凑齐 `top_k` 个,这时会把 **rerank_score 为负的 chunk 也塞进响应**。
+
+**根因**:[apps/api/app/adapters/retrieval/hybrid_retriever.py:294-295](apps/api/app/adapters/retrieval/hybrid_retriever.py#L294-L295) rerank 排序后直接截 top_k:
+
+```python
+scored.sort(key=lambda c: c.rerank_score or float("-inf"), reverse=True)
+return scored[:top_k]
+```
+
+没有任何 rerank_score 下限过滤 — 即使整个 pool 的 rerank_score 都是负数,也要返回 top_k 个。
+
+**对比数据**:
+| 指标 | `pool_top_n=50` (默认) | `pool_top_n=200` (调大) |
+|---|---|---|
+| dense 召回 | 50 | 200 |
+| BM25 召回 | 29 | 29(词命中稀疏封顶) |
+| merged pool | ~50 | 200 |
+| positives (rerank_score > 0) | 9 | 9(没多召到) |
+| rank 10 来源 | 不会召到无关 | 召到 Sandbox 教程(无关) |
+| `elapsed_ms` | ~5s | 19,245(19s) |
+
+**核心负反馈**:
+- positive 召回稀疏时,BM25 召回数封顶(词命中只有 29),dense 4x 扩召只召到 distance 0.5+ 的边缘 chunk
+- reranker 给这些边缘 chunk 打负分(rank 9: -2.51, rank 10: -3.34),但代码仍把它们塞进 top_k
+- 用户拿到的 top-10 包含 1 个 rerank_score 负分的无关 chunk
+
+**为什么这是设计缺口而非 bug**:
+- selection doc §6.7 参数表「Reranker 阈值 0.3」⚠️ 待实测校准 — 阈值 0.3 提到了但**未在 rerank 阶段实施硬过滤**,只在「待校准」状态
+- §6.6 的 R5 降级契约是「无 reranker / compute_scores raise / 长度 mismatch」三种,没覆盖「rerank 全负」这种语义边界
+- rerank 阈值 0.3 实施后,rerank_score < 0.3 的 chunk 应该被丢弃而不是被凑数
+
+**待决策问题**:
+
+| 方案 | 偏离 §6.6 精神? | 做法 | 何时合适 |
+|---|---|---|---|
+| **A. rerank 截断到第一个负分** | ❌ 不偏离 | rerank 排序后,丢弃 rerank_score < 0(或多拐点)的 chunk,返回实际 positive 数 | 通用,防止凑数 |
+| **B. 阈值 0.3 硬过滤** | ❌ 不偏离 | 实装 §6.7 提到的 0.3 阈值,丢弃低于阈值的 chunk | 与表对齐,但需实测校准 |
+| **C. 文档化限制** | ❌ 不偏离 | API doc 注明 pool_top_n / top_k 调整不应超出 positive 空间 | 短期止血 |
+| **D. 同时 top_k = min(top_k, positives)** | ❌ 不偏离 | 路由响应显式给 `actual_returned_count`,top_k 为上限 | 信息透明 |
+
+**决策状态**:⏸ **不在本轮决策,与 §6.6.1 一起等下一轮 Phase C 迭代时一并治理**。短期若用户频繁踩到,可在 `_summarise_stats` 加 `negative_rerank_in_top_k` 计数先做运营可见性。
+
+#### 6.6.3 `scope.material_ids: []` 与 `None` 同义(产品决策 2026-08-05)
+
+**用户决策 (2026-08-05):** "`scope.material_ids=[]` 就是等同 None"——空 list 与未传字段同义,均表示「本维度不约束,全 corpus」。此前 §6.6.3 草稿描述为 "silent 设计违反"(草稿列了 A/B/C/D 方案,等下一轮治理),本节**翻案**:这不是 bug,是 **产品决策**;但需要把「R2 契约(strict-empty 必须返 0 行)」正式改写。
+
+**改写后的语义表**:
+
+| 字段 | 改写后语义 | 实现位置 |
+|---|---|---|
+| `material_ids=None`(未传) | 不约束,全 corpus | repo `if material_ids:` 短路 |
+| **`material_ids=[]`(空 list)** | **等同 None,全 corpus**(决策) | repo `if material_ids:` 短路 |
+| `material_ids=[uuid]`(非空) | 限定到该素材 | repo `WHERE material_id IN (...)` |
+
+**docstring 已对齐** (2026-08-05 改):
+- [scope_filter.py:18-35](apps/api/app/adapters/retrieval/scope_filter.py#L18-L35) 模块 docstring — 「R2, revised 2026-08-05」段落,显式声明 `None` 与 `()` 在 retriever 层都查全 corpus
+- [scope_filter.py:42-52](apps/api/app/adapters/retrieval/scope_filter.py#L42-L52) `ScopeFilter` class docstring — 「`None` and `()` are both treated as "unset" at the retriever layer」
+- [scope_filter.py:62-82](apps/api/app/adapters/retrieval/scope_filter.py#L62-L82) `from_selected_material_ids` — 「None / empty list/tuple → both map to "no constraint"」
+- [scope_filter.py:82-93](apps/api/app/adapters/retrieval/scope_filter.py#L82-L93) `to_material_id_list` — 「`()` → `[]` — **but note**: the repo's `if material_ids:` short-circuit treats `[]` the same as `None`」
+- [scope_filter.py:112-121](apps/api/app/adapters/retrieval/scope_filter.py#L112-L121) `is_empty` — 「⚠️ Object-level distinction only (2026-08-05)」
+- [dense_retriever.py:125-130](apps/api/app/adapters/retrieval/dense_retriever.py#L125-L130) `recall` R2 — 「`scope.to_material_id_list()` passes `None` or `[]` through; the repo treats both as "no constraint"」
+- [bm25_retriever.py:9-14](apps/api/app/adapters/retrieval/bm25_retriever.py#L9-L14) 模块 docstring — 「`material_ids=None` and `material_ids=[]` **identically**」
+- [routes/retrieval.py:62-72](apps/api/app/adapters/http/routes/retrieval.py#L62-L72) `ScopeBody` — 「`None` or an empty list on a field both mean "do not constrain this dimension"」
+
+**根因(不变,现在合法化)**:[apps/api/app/adapters/persistence/knowledge_repository.py:265-266](apps/api/app/adapters/persistence/knowledge_repository.py#L265-L266)(dense) 与 [538-539](apps/api/app/adapters/persistence/knowledge_repository.py#L538-L539)(BM25) 的 `if material_ids:` 短路**正是这个产品决策的实现**——`[]` 与 `None` 都让 WHERE 子句跳过,等同全 corpus。PostgreSQL `WHERE material_id = ANY([])` 报 syntax error(空 IN list),所以 `if material_ids:` 是合法且唯一干净的写法。
+
+**为什么选「`[]` 等同 None」**(对比旧 A/B/D 方案):
+
+| 旧方案 | 缺点 | 新决策 |
+|---|---|---|
+| A. 改 repo 加 strict-empty 分支 | 增加 repo 的 "三种状态" 分支(None / `[]` / 非空);SQL 路径多一条;与 PostgreSQL `ANY([])` syntax error 互斥,只能改 Python 侧 | 不选 |
+| B. 改 route 把 `[]` 转 `None` | 治标不治本——绕过 docstring 不改,其它调用方直接拿 ScopeFilter 仍看到 `()` | 不选 |
+| **C. 文档化「`[]` 等同 None」** | **零代码改动,只改 docstring 契约;最简单** | **✅ 选** |
+| D. 加 `scope_empty_count` 计数 | 运营可见性有意义,但前提是「`[]` ≠ None」;新决策下没有"silent empty"需要曝光 | 不选 |
+
+**对象层 `None` vs `()` 的保留价值**:`is_empty()` 仍区分 None 与 () —— 这是诊断接口,不是行为开关。`tests/unit/test_scope_filter.py:6-15` 的两个测试 (`test_from_selected_material_ids_none_is_strict_empty` / `..._empty_list_is_explicit_empty`) 验证对象层区分仍存在,未破坏。
+
+**适用 vs 不适用场景**:
+
+| 场景 | 新语义下 |
+|---|---|
+| 用户前端 UI「清空所有素材过滤」→ 传 `material_ids: []` | 等同不传,全 corpus 召回(预期行为) |
+| multi-material task 误删选中素材 → `selected_material_ids=[]` | 等同不传,全 corpus 召回(预期行为) |
+| 测试 fixture 期望「不应召回任何素材」 | 用 `selected_material_ids=[<不存在的 UUID>]`(non-empty + no-match)而不是 `[]` |
+| 调用方想"严格空"语义 | 不再支持——若 R3/R4 真需要,改用 A 方案独立 PR |
+
+**决策状态**:✅ **已决策 2026-08-05;选 C。docstring 已对齐,代码不变,旧 R2 契约正式作废**。
+
 ### 6.7 端到端参数表 + 延迟预算(审查修订)
 
 **参数表**:
@@ -955,16 +1164,16 @@ def rerank_top_k(query: str, candidates: list[Chunk], top_k: int = 10) -> list[C
 
 **延迟预算(CPU,审查修订 P2/P3)**:
 
-> ⚠️ 下表为 CPU 估算,**Phase C 必须实测**。优化手段(见 §9.4):两阶段检索、结果缓存、reranker 量化。
+> ⚠️ 下表为 CPU 估算。**2026-08-05 起运行时背书**:`HybridRetriever.last_timing`(B6)实际测量每阶段 wall-clock 并通过 `POST /v1/retrieval/search` 的 `dense_ms / bm25_ms / rrf_ms / rerank_ms` 字段返回。e2e (`scripts/e2e_phase_c_real.py`) 跑通后会刷新本页数字;遇延迟回归直接看 per-stage 字段定位瓶颈。优化手段(见 §9.4):两阶段检索、结果缓存、reranker 量化。
 
-| 阶段 | 耗时估算(CPU) | 说明 |
-|---|---|---|
-| MultiQuery LLM 生成 3 变体 | ~1s | 走 GLM API,网络往返 |
-| query 端 bge-m3 forward(3 变体) | ~0.9s | ~300ms × 3 |
-| 两路召回(dense+BM25) | ~0.1-0.2s | pgvector + 倒排,并行 |
-| RRF 融合 | <10ms | 纯内存 |
-| Rerank(原始 query × 50 pair) | ~5s | ⚠️ 瓶颈;bge-reranker ~100ms/pair |
-| **单次检索总延迟** | **~7s** | 离线生成可接受;对话场景建议两阶段+缓存 |
+| 阶段 | 耗时估算(CPU) | 说明 | 2026-08-05 实测(11 materials) |
+|---|---|---|---|
+| MultiQuery LLM 生成 3 变体 | ~1s | 走 GLM API,网络往返 | 暂未实装(§6.6.1 / F8:F4/R3/R4 触发时) |
+| query 端 bge-m3 forward(3 变体) | ~0.9s | ~300ms × 3 | 走 warmup 后 ~0.3s/变体,变体数 1 时此项 ≈ dense_ms 的一部分 |
+| 两路召回(dense+BM25) | ~0.1-0.2s | pgvector + 倒排,并行 | dense_ms ≈ 50-200ms / bm25_ms ≈ 50-200ms(实测随 corpus 增大而增长) |
+| RRF 融合 | <10ms | 纯内存 | rrf_ms ≈ 0-5ms |
+| Rerank(原始 query × 50 pair) | ~5s | ⚠️ 瓶颈;bge-reranker ~100ms/pair | rerank_ms ≈ 5-7s(默认 pool_top_n=50) |
+| **单次检索总延迟** | **~7s** | 离线生成可接受;对话场景建议两阶段+缓存 | elapsed_ms ≈ 7s(含路由 + JSON 序列化) |
 
 **注入 LLM 的 token 预算(按 provider tokenizer,见 §3.2.1)**:
 
@@ -985,15 +1194,15 @@ def rerank_top_k(query: str, candidates: list[Chunk], top_k: int = 10) -> list[C
 ```
 adapters/retrieval/
 ├── __init__.py
-├── query_reformulator.py        # MultiQuery + 对话重写
-├── scope_filter.py              # ScopeFilter dataclass + SQL 注入辅助
-├── dense_retriever.py           # 封装 MaterialRepository.search_chunks_by_vector
-├── sparse_retriever.py          # 预留(本阶段不实现,sparse 不采用 §4.3;未来启用时填充)
-├── bm25_retriever.py            # jieba + BM25 召回
-├── rrf.py                       # RRF 算法
-├── bge_reranker.py              # bge-reranker-v2-m3 包装
-├── hybrid_retriever.py          # 组合上述,对外暴露 retrieve(query, scope, top_k)
-└── eval.py                      # 检索评估(用 LlamaIndex evaluation 子模块,见 §6.11)
+├── query_reformulator.py        # ⚠️ 未实现(MultiQuery 本阶段推迟到 R3+R4 触发;见 §6.9 现状)
+├── scope_filter.py              # ✅ ScopeFilter dataclass + to_material_id_list()(R2:[]/None 同义,产品决策 2026-08-05;见 §6.6.3)
+├── dense_retriever.py           # ✅ 封装 MaterialRepository.search_chunks_by_vector + SET LOCAL hnsw.ef_search=100 + 维度/NaN/L2-norm 校验
+├── sparse_retriever.py          # ⚠️ 未实现(本阶段不实现,sparse 不采用 §4.3;未来启用时填充)
+├── bm25_retriever.py            # ✅ jieba + tokenise_for_bm25 + repo.search_bm25(df<2 已在 repo 侧过滤)
+├── rrf.py                       # ✅ rrf_fuse(rankings, k=60) 纯函数;stable sort 保留相同排名首次出现序
+├── bge_reranker.py              # ✅ bge-reranker-v2-m3 包装 + default_reranker() 单例
+├── hybrid_retriever.py          # ✅ dense → bm25 → rrf → rerank 编排,asyncio.gather + return_exceptions 吸收 R5/R6
+└── eval.py                      # ✅ 检索评估(纯 Python,~30 行 hit_rate@k/recall@k/MRR,见 §6.11 现状)
 ```
 
 **端口接口**(对接 LangGraph 节点,async,与 §6.9 接入代码一致):
@@ -1002,7 +1211,7 @@ adapters/retrieval/
 class HybridRetriever:
     async def recall_and_fuse(
         self,
-        queries: list[str],          # 多 MultiQuery 变体召回,扩大覆盖
+        queries: list[str],          # ⚠️ 当前=检索原始 queries;MultiQuery 变体扩展是 §6.9 后续项
         scope: ScopeFilter | None = None,
         pool_top_n: int = 50,        # RRF 融合后取前 50 进 rerank
     ) -> list[RetrievedChunk]: ...
@@ -1015,54 +1224,80 @@ class HybridRetriever:
     ) -> list[RetrievedChunk]: ...
 ```
 
-`RetrievedChunk` 沿用现有 dataclass(`apps/api/app/application/ports/material_repository.py` 已定义)。§6.9 的 runner 先 `recall_and_fuse` 再 `rerank`(原始 query),两步分离以避免对变体重复 rerank。
+`RetrievedChunk` 沿用现有 dataclass(`apps/api/app/application/ports/material_repository.py` 已定义),Phase C 新增 `bm25_score` / `rrf_score` / `rerank_score` 三个可选字段用于分数持久化(msgpack 序列化兼容,默认值填零)。§6.9 的 runner 先 `recall_and_fuse` 再 `rerank`(原始 query),两步分离以避免对变体重复 rerank。
 
 ### 6.9 与现有 LangGraph 接入
 
-**当前 `tools.py` 的 `_make_retrieval_runner` 是 placeholder,改为真实实现**:
+**当前 `tools.py` 的 `_make_retrieval_runner` 是 placeholder,改为真实实现**(Phase C / C5 已落地,C9 同步 doc):
 
 ```python
-# apps/api/app/infrastructure/langgraph/tools.py 改造
+# apps/api/app/infrastructure/langgraph/tools.py 真实实现(C5 落地)
 def _make_retrieval_runner(
     session: AsyncSession,
-    selected_material_ids: list[UUID],
-    embedder: EmbedderProtocol,
+    selected_material_ids: list[UUID] | None,
+    hybrid_retriever: HybridRetriever | None,  # ← 仅 full_inject=False 时非 None
+    *,
+    use_knowledge_base: bool,
 ) -> Callable:
-    """返回 LangGraph ToolNode 兼容的检索函数"""
+    """返回 LangGraph ToolNode 兼容的检索函数。
+
+    full_inject=False 任务:retriever 已构建,直接调 recall_and_fuse + rerank
+    full_inject=True  任务:retriever=None,返回 _NO_RETRIEVER_NOTE(占位说明,不检索)
+    """
 
     async def run(retrieval_queries: list[str], **_) -> str:
-        # 1. MultiQuery 展开(仅用于召回扩面)
-        reformulator = MultiQueryReformulator()
-        all_queries = []
-        for q in retrieval_queries:
-            all_queries.extend(reformulator.reformulate(q))
+        # ⚠️ 当前实装:retrieval_queries 直接当 recall 输入,不做 MultiQuery 展开。
+        #    §6.2 的 MultiQueryReformulator 已在本阶段推迟(R3+R4 触发时再加),
+        #    故 HybridRetriever.recall_and_fuse 一次收到 actor 的原始 queries。
+        if hybrid_retriever is None:
+            return _NO_RETRIEVER_NOTE  # full_inject=True 任务不重复检索
 
-        # 2. scope 过滤
+        # scope:selected 优先;否则全库(scope=None 对应 ScopeFilter(material_ids=None))
         scope = ScopeFilter(material_ids=selected_material_ids)
 
-        # 3. 两路召回(dense + BM25)+ RRF 融合(多 query 各自召回后并集去重)
-        retriever = HybridRetriever(session, embedder, reranker)
-        candidates = await retriever.recall_and_fuse(
-            queries=all_queries,      # 多变体召回,扩大覆盖
+        candidates = await hybrid_retriever.recall_and_fuse(
+            queries=retrieval_queries,
             scope=scope,
-            pool_top_n=50,            # RRF 后取 Top-50 进 rerank
+            pool_top_n=50,
         )
 
-        # 4. Rerank:⚠️ 只用【原始 query】精排,不用变体(§6.6)
+        # ⚠️ Rerank 只用【原始 query】精排,不用变体(§6.6;当前实装也只一条原始 query)
         original_query = retrieval_queries[0] if retrieval_queries else ""
-        chunks = await retriever.rerank(
-            query=original_query,     # 原始 query,非变体
+        chunks = await hybrid_retriever.rerank(
+            query=original_query,
             candidates=candidates,
             top_k=10,
         )
 
-        # 5. 渲染为 <kb>...</kb> 注入 prompt(带 token 预算裁剪,§6.7)
-        return _render_kb_block(chunks)
+        return _format_retrieved_chunks(chunks, query=original_query)
 
     return run
+
+
+def build_tool_node(
+    session: AsyncSession,
+    *,
+    selected_material_ids: list[UUID] | None,
+    hybrid_retriever: HybridRetriever | None,
+    use_knowledge_base: bool,
+    web_search_enabled: bool,
+) -> ToolNode:
+    """C5 入口:state_graph.run_reflection_graph 在 build_graph 前按任务 full_inject 分流构造 retriever,
+    把构造好的 retriever 透传给本函数;不再像 v1 那样每次 tool_node 调用时新建 embedder / repo。
+    """
+    ...
 ```
 
-`generate_draft.py` 的 `seed_retrieve` 全量读取 selected_materials 的行为**维持不变(这是正确的)**。是否全量由任务的 `full_inject` 标志决定(见 §6.10),不由系统自动判断 context 上限。
+**`generate_draft.py` 的 `seed_retrieve` 全量读取 selected_materials 的行为**维持不变(这是正确的)**。是否全量由任务的 `full_inject` 标志决定(见 §6.10),不由系统自动判断 context 上限。
+
+#### 6.9.1 Phase C 实装 vs 本节原草案的偏差
+
+| 原草案 | 实装 | 原因 |
+|---|---|---|
+| `MultiQueryReformulator` 在 `_make_retrieval_runner` 入口展开 queries | **未实现**;`retrieval_queries` 直接进 HybridRetriever | MultiQuery 收益在 R3+R4(主题检索 + 对话)才显著,本阶段 actor 的 retrieval_queries 通常 1–2 条,先打通 R2/R3(全量注入分流 + HybridRetriever);推到 R3+R4 触发时再加 §6.2 的 reformulator |
+| 每次 tool_node 调用时新建 `HybridRetriever(session, embedder, reranker)` | **state_graph.run_reflection_graph 一次构造**,透传到 `build_tool_node` | per-call 重建会让 bge-m3 / bge-reranker 模型加载跨多次调用;per-task 构造既减少开销又让 PoolScopeFilter 与 selected_material_ids 一致 |
+| `retriever.rerank` 失败 → 直接抛出 | **R5 degrade**:warn 日志 + 退回 RRF 排序前 top_k | 选择 doc §9.4 ⑥ 熔断,检索失败不应让 actor 整轮 crash |
+| `tools.py` 没有 `web_search_enabled` 分支 | **已加**:web 开启时 runner 调 web_search + 同样走 `<web>` 包封 | US5 联网检索 §C(联网搜索 done)同期落地 |
 
 ---
 
@@ -1102,84 +1337,107 @@ class ArticleTask:
 | 写作中补充检索 | HybridRetriever(scope=全库或指定) | 某论点缺证据,补查 |
 | R4 对话问答 | HybridRetriever | 全量不现实,必须检索 |
 
-### 6.11 检索评估(LlamaIndex evaluation 子模块)
+### 6.11 检索评估
 
-> **决策:检索评估用 LlamaIndex 的 evaluation 子模块(仅 `llama-index-core`,不引全栈)**。
-> 这**不与 §2.2"不引入 LlamaIndex 全栈"冲突**——不在**生产检索路径**引入 retriever / index / queryengine 抽象(评估期写一个 `BaseRetriever` 适配器喂给 `RetrieverEvaluator`,仅为评估服务,不进运行时)。这也是 §2.2 精确化后允许的"仅 evaluation 子模块"用法。
+> **决策(2026-08-04 修订)**:评估改用**纯 Python ~30 行自写**(`app/adapters/retrieval/eval.py` + `scripts/eval_hybrid_retrieval.py`),**不引入 LlamaIndex**。
+>
+> 修订原因:`llama-index-core` 间接依赖 `torch + transformers + nltk + spacy + networkx + ...`,bge-m3/bge-reranker 已经在吃 FlagEmbedding 的依赖,再叠加 LlamaIndex 会让检索栈依赖图膨胀 ~1.5 GB,而 hit_rate@k / recall@k / MRR 的算法本身是 ~30 行纯数学。
+>
+> **API 形状对齐 LlamaIndex**:`EvalExample(query, expected_chunk_ids)` ≈ LlamaIndex 的 `(query, expected_doc_ids)`,未来若要切回 LlamaIndex 是一行替换(`generate_question_context_pairs` → 仍可作为评估集生成器)。
 
-#### 6.11.1 为什么用 LlamaIndex evaluation
-
-- **内置 `RetrieverEvaluator`**(算 hit rate / MRR)+ **`generate_question_context_pairs`**(自动生成评估集),省 ~200 行自写评估代码;
-- 纯工具,只依赖 `llama-index-core`,不引框架抽象;
-- 直接解决 §9.1 P18(评估集构建)。
-
-#### 6.11.2 评估集构建(解决 P18)
-
-用 `generate_question_context_pairs` 从已有 chunks 自动生成 `(query, relevant_chunk_id)` 对:
+#### 6.11.1 实装:纯 Python evaluator
 
 ```python
-from llama_index.core.evaluation import generate_question_context_pairs
+# apps/api/app/adapters/retrieval/eval.py (C7 落地)
+@dataclasses.dataclass(frozen=True)
+class EvalExample:
+    query: str
+    expected_chunk_ids: frozenset[uuid.UUID]
+    scope: ScopeFilter | None = None
 
-# 从已有 material_chunks 构建 LlamaIndex Document,自动生成 query→context 对
-qa_dataset = generate_question_context_pairs(
-    documents=craftink_chunks_to_llamaindex_docs(),  # 适配:RetrievedChunk → Document
-    llm=glm_llm_adapter,                             # 走 GLM,有成本,适合小规模
-    num_questions_per_chunk=2,                       # 每 chunk 生成 2 个问题
-)
-qa_dataset.save_json("eval/qa_dataset_v1.json")      # 版本化,可复用
+@dataclasses.dataclass(frozen=True)
+class EvalReport:
+    n: int
+    n_total: int
+    k: int
+    hit_rate_at_k: float
+    recall_at_k: float
+    mrr: float
+    used_rerank: bool
+
+    def meets_threshold(self, *, recall_threshold: float = DEFAULT_RECALL_K_THRESHOLD) -> bool: ...
+    def summary(self) -> str: ...
+
+DEFAULT_RECALL_K_THRESHOLD = 0.80   # 项目硬门槛(§6.11.4)
+
+async def evaluate(retriever, examples, *, top_k=10, use_rerank=True) -> EvalReport: ...
 ```
 
-**评估集构建策略**(§9.1 P18 三选一,推荐组合):
-1. **LlamaIndex 自动生成**(起步):省人工,但质量取决于 LLM,需抽检;
-2. **人工标注 50-100 对**(校准):对关键 bad case 人工标注,作为基准集;
-3. **历史成功任务挖掘**(长期):从已审核通过的文章任务里提取"主题 → 实际用到的 chunk"作为正样本。
+**核心算法**(~30 行):
 
-#### 6.11.3 适配层(RetrieverEvaluator 接入 craftInk)
+- `_hit_rank(top_k_ids, expected)` → 首个 expected id 的 0-based rank(或 None)
+- `_overlap_count(top_k_ids, expected)` → |expected ∩ top-k ∩ top_k.size()|
+- per-example `recall@k = overlap / |expected|`,per-example `mrr = 1/(rank+1)`(rank=None → 0)
+- 空 `expected_chunk_ids` 的样例**不计入** hit_rate/mrr 分母(无正确答案不算误判)
 
-`RetrieverEvaluator` 需要 LlamaIndex `BaseRetriever`,写 adapter 把 `HybridRetriever` 适配:
+#### 6.11.2 CLI 入口
 
-```python
-# apps/api/app/adapters/retrieval/eval.py
-from llama_index.core import NodeWithScore, TextNode
-from llama_index.core.retrievers import BaseRetriever
-from llama_index.core.evaluation import RetrieverEvaluator
+```bash
+# 评估 + 阈值门控(默认 recall@10 ≥ 0.80)
+python scripts/eval_hybrid_retrieval.py \
+    --eval-set var/eval/hybrid_sample.json \
+    --top-k 10 \
+    --threshold 0.80
 
-class CraftInkRetrieverAdapter(BaseRetriever):
-    """把 craftInk HybridRetriever 适配成 LlamaIndex BaseRetriever(评估用)"""
-    def __init__(self, hybrid_retriever, scope=None):
-        self._retriever = hybrid_retriever
-        self._scope = scope
+# A/B 测:关掉 rerank 看纯 RRF 融合表现
+python scripts/eval_hybrid_retrieval.py \
+    --eval-set var/eval/hybrid_sample.json \
+    --no-rerank --no-gate
 
-    def _retrieve(self, query_bundle):
-        chunks = self._retriever.retrieve(query_bundle.query_str, scope=self._scope)
-        return [
-            NodeWithScore(node=TextNode(id_=str(c.chunk_id), text=c.content_md), score=c.score)
-            for c in chunks
-        ]
-
-def run_eval(qa_dataset, hybrid_retriever, scope=None):
-    adapter = CraftInkRetrieverAdapter(hybrid_retriever, scope)
-    evaluator = RetrieverEvaluator.from_metric_names(
-        ["hit_rate", "mrr"],  # hit_rate = recall@k
-    )
-    return evaluator.evaluate(qa_dataset, adapter)  # → 评估报告 DataFrame
+# 只看报告不卡门控(dry-run)
+python scripts/eval_hybrid_retrieval.py \
+    --eval-set var/eval/hybrid_sample.json \
+    --no-gate
 ```
+
+退出码:0=PASS(达标),1=FAIL(未达阈值),2=no-ground-truth(评估集空)。
+
+#### 6.11.3 评估集格式(`var/eval/hybrid_sample.json`)
+
+```json
+[
+  {
+    "query": "kotlin 协程 与 通道 的 关系",
+    "expected_chunk_ids": ["<uuid>", "<uuid>"],
+    "scope": null
+  },
+  ...
+]
+```
+
+`scope` 可选:`null` = 全库;否则是 `ScopeFilter` JSON(见 §6.3)。
+
+**不能从 chunk 内容自动挖**(circular:用检索器自己评估自己),必须**人工策划**或人工抽检 LlamaIndex `generate_question_context_pairs`(后者本阶段未启用,§6.11 修订版未包含)。
 
 #### 6.11.4 评估指标与验收
 
 | 指标 | 含义 | 验收 |
 |---|---|---|
-| **hit_rate**(= recall@k) | retrieved top-k 含 relevant context 的 query 比例 | **recall@10 ≥ 0.80**(§8.1) |
-| **MRR** | relevant context 的倒数排名均值 | 监控趋势,无硬阈值 |
+| `hit_rate@10`(= recall 的"有/无") | retrieved top-10 含 relevant context 的 query 比例 | 监控趋势,无硬阈值 |
+| `recall@10` | 期望 chunk 在 top-10 内的召回率(mean overlap / \|expected\|) | **≥ 0.80**(项目硬门槛,§8.1) |
+| `MRR` | relevant context 的倒数排名均值 | 监控趋势,无硬阈值 |
 
 #### 6.11.5 评估流程
 
-1. 从已有素材构建 corpus(复用 material_chunks);
-2. `generate_question_context_pairs` 生成评估集(或人工标注基准集);
-3. `CraftInkRetrieverAdapter` 包装 HybridRetriever;
-4. `RetrieverEvaluator` 跑评估,输出 recall@10 / MRR 报告;
-5. 调参(dense 召回数、BM25 参数 k1/b 与低频词过滤、rerank 候选数)→ 重跑 → 对比;
-6. 触发 sparse 评估:若 recall@10 < 0.80 且调参无效,按 §4.3.2 评估启用 sparse。
+1. **人工/抽检**构建评估集(写 `var/eval/<name>.json`,≥30 样例才有统计意义)
+2. `scripts/eval_hybrid_retrieval.py --eval-set X.json --threshold 0.80` 跑评估 + 门控
+3. 调参(`HybridRetriever.rrf_k` / `pool_top_n` / `DenseRetriever.hnsw_ef_search` / rerank candidate 上限)— 见 `hybrid_retriever.py` docstring 的 **Phase C / C8 tuning knobs** 段
+4. 触发 sparse 评估:若 recall@10 < 0.80 且调参无效,按 §4.3.2 评估启用 sparse
+
+#### 6.11.6 端到端 smoke + integration marker
+
+- `tests/unit/test_hybrid_retrieval_e2e_smoke.py`:**每次 commit 跑**,全 fake 验证 wiring 契约(任务 full_inject → state_graph 真的构造 HybridRetriever → tool_node 调用 → dense + BM25 都被触达)
+- `tests/integration/test_hybrid_retrieval_e2e.py`:`@pytest.mark.integration`,**需要 live PG + FlagEmbedding 模型权重**,默认 skip;`pytest -m integration` 启用后跑真 HybridRetriever + 真 recall@10 ≥ 0.80 门槛(§6.11.4)
 
 ---
 
@@ -1409,13 +1667,14 @@ C8. 调参:scope filter / MultiQuery 数量 / RRF k
 | **FlagEmbedding CPU 推理慢** ⚠️(提级) | 大批量 embedding 调用 / 实时检索 query 编码 | **§5.1 数字待实测校准**;短期 batch=32 + INT8;长期 TEI sidecar(§5.5) |
 | **rerank 实时延迟超标** ⚠️ | CPU 上 ~100ms/pair,Top-50 → ~5s | R4 对话场景优先:减 MultiQuery 到 2 / 候选降到 30 / reranker 上 GPU |
 | **pgvector HNSW + scope 过滤召回不足** ⚠️ | scope 小 / ef_search 不足 | §6.3 已给调优方案(ef_search=100 / 小 scope 走顺序扫描 / iterative_scan) |
-| **依赖冲突(transformers/torch)** ⚠️ | FlagEmbedding + langchain 都依赖 transformers+torch | Phase B 初跑 pip-audit 锁版本(§8.5);不引 sentence-transformers |
+| **依赖冲突(transformers/torch)** ⚠️ | FlagEmbedding + langchain 都依赖 transformers+torch | Phase B 初跑 pip-audit 锁版本(§8.5);不引 sentence-transformers;**特别留意 transformers 5.x 兼容性,见 §5.2 约束 + P19 silent degrade 风险** |
 | **jieba 词典缺术语** | 项目内部代号 / 行业专有名词 | 提供 `craftInk_terms.txt` 用户词典加载接口 |
 | **PostgreSQL 倒排表膨胀** | BM25 单 chunk 词项行多 | 查询时过滤低频词(`df<2`,见 §4.3.5);定期 VACUUM |
 | **RRF 某路召回为空** | query 纯语义,BM25 零命中 | 空路不参与 RRF(不报错),退化为 dense 主导;不强制补齐 |
 | **bge-m3 模型版本升级** | BAAI 发布新版本 | pin 版本 `bge-m3@<commit>`,升级走完整 re-import 流程(§4.4) |
 | **Memory 提取误判** | LLM 提取噪声记忆 | `confidence < 0.5` 的不自动写入;提供用户删除入口 |
 | **评估集缺失(无法算 recall)** ⚠️(P18) | Phase C 验收需 ground truth | 用 LlamaIndex `generate_question_context_pairs` 自动生成(§6.11.2)+ 人工抽检;长期从历史成功任务挖掘 |
+| **rerank silent degrade 被静默吞** ⚠️(2026-08-04 新增,P19) | transformers 5.x / FlagEmbedding 兼容性破坏 → `compute_scores` raise → HybridRetriever.rerank R5 降级为 RRF 顺序 → `used_rerank=true` 但 `rerank_score=null` | ① `pyproject.toml` pin `transformers>=4.46,<5`(§5.2);② 路由 `used_rerank` 改成从 `rerank_score is not None` 派生(§6.6);③ 上线前必须用 `scripts/e2e_phase_c_real.py` 真跑 rerank 用例,断言 rerank_score 非 null + 顺序与 RRF 不同;memory `craftink-rerank-silent-degrade` |
 
 ### 9.2 不做的权衡
 
@@ -1464,6 +1723,8 @@ C8. 调参:scope filter / MultiQuery 数量 / RRF k
 | ⑥ | **超时熔断 + 降级**(检索硬超时 30s,超时退化为 dense-only 快速召回,跳过 rerank,返回部分结果) | 保证不卡死 | 所有 |
 | ⑦ | 索引(SQL:HNSW ef_search + iterative_scan + 定期 ANALYZE;BM25 限制 query 词数) | 防退化 | 大 scope |
 
+> **⑥ 实装状态(2026-08-05)**:本项**未实装**。用户决策暂不加——不加仅「慢不崩」(rerank 有 `MAX_RERANK_CANDIDATES=512` 输入维度兜底,默认 pool_top_n=50 → 5s 不痛;最坏 ~51s 可预估,不 crash / 不数据错误)。等真触发超时(pool_top_n 调爆 + CPU 抢占)再加:rerank 加 `asyncio.wait_for` + `asyncio.to_thread` 超时降级为 **RRF 顺序**(非本表字面 dense-only——rerank 输入已是 RRF pool,降级复用 RRF 不浪费召回,且与 §6.6 R5 契约一致;路由 `used_rerank` 从 `rerank_score` 派生会自动反映降级)。详见 `docs/phase-c-glm-audit_20260804.md` §3.2 F4。
+
 **建议**:**① + ② 为标配**(两阶段 + 缓存),几乎覆盖所有分钟级场景;③④⑥ 按场景叠加。
 
 ---
@@ -1498,6 +1759,7 @@ C8. 调参:scope filter / MultiQuery 数量 / RRF k
 | D22 | ParadeDB | 不引入(许可证风险) |
 | D23 | Embedding 加载库 | **FlagEmbedding**(非 sentence-transformers)——官方适配最优 + 一个库搞定 emb+rerank + sparse 升级零迁移(§5.1.1) |
 | D24 | 检索评估工具 | **LlamaIndex evaluation 子模块**(仅 `llama-index-core`,非全栈)——算 recall/MRR + 生成评估集,不引框架抽象(§6.11) |
+| D25 | transformers 版本约束 | **`<5`**(>=4.46,<5),为兼容 FlagEmbedding 1.4.0 的 `XLMRobertaTokenizer.prepare_for_model` 调用(§5.2 / §6.6 / §9.1 P19);FlagEmbedding 发 transformers-5.x 兼容版本后再放开 |
 
 ### 10.2 已确认不再使用
 

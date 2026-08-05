@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.application.ports.material_repository import RetrievedChunk
-from app.domain.knowledge.material import Directory, Material, MaterialChunk
+from app.domain.knowledge.material import Directory, Material, MaterialChunk, MaterialStatus
 from app.infrastructure.db.models import (
     BM25TermORM,
     DirectoryORM,
@@ -68,9 +68,43 @@ class MaterialRepositoryImpl:
         row.directory_id = material.directory_id
         await self._session.flush()
 
-    async def delete(self, material_id: uuid.UUID) -> None:
-        await self._session.execute(delete(MaterialORM).where(MaterialORM.id == material_id))
+    async def delete(
+        self,
+        material_id: uuid.UUID,
+        *,
+        require_status: MaterialStatus | None = None,
+    ) -> bool:
+        """物理删除素材。
+
+        顺序:
+          1. ``delete_chunks_for_material(material_id)`` — 触发 FK CASCADE
+             清空 ``material_embeddings`` + ``bm25_terms``,并维护
+             ``word_dictionary.df``(per §4.3.5)。
+          2. ``DELETE FROM materials WHERE id = ...`` —
+             ``material_chunks`` 已空,不再撞 ``material_chunks.material_id``
+             的 NO ACTION FK(migration 0002 缺 ondelete)。
+
+        :param require_status: 若给定,要求素材当前 status 等于此值,否则
+            抛 ``ValueError``(HTTP 路由用 ARCHIVED 防误删 READY)。
+            传 ``None`` 时不校验 status — ``transfer_article.py`` 重命名
+            分支靠这条不校验的契约工作。
+        :return: ``True`` if deleted, ``False`` if material not found.
+        :raises ValueError: status 不等于 ``require_status``(当 ``require_status`` 非 None)。
+        """
+        material = await self.get(material_id)
+        if material is None:
+            return False
+        if require_status is not None and material.status != require_status:
+            raise ValueError(
+                f"Material {material_id} status={material.status} "
+                f"cannot be deleted; required status={require_status}"
+            )
+        await self.delete_chunks_for_material(material_id)
+        await self._session.execute(
+            delete(MaterialORM).where(MaterialORM.id == material_id)
+        )
         await self._session.flush()
+        return True
 
     async def list_in_directory(self, directory_id: uuid.UUID) -> list[Material]:
         stmt = (
@@ -215,6 +249,16 @@ class MaterialRepositoryImpl:
                 dist,
             )
             .join(chunk_alias, chunk_alias.id == MaterialEmbeddingORM.chunk_id)
+            .join(MaterialORM, MaterialORM.id == chunk_alias.material_id)
+            # Archived materials are excluded from retrieval (R-archive).
+            # State machine: ``Material.archive()`` transitions to ARCHIVED,
+            # a terminal state with no outgoing transition (per domain
+            # material.py §MATERIAL_TRANSITIONS). Re-import already
+            # skipped archived rows; this closes the same gap on the
+            # retrieval SQL path so an archived chunk never reaches the
+            # generator's context. Reversible — flipping status back to
+            # READY restores recall on the next query, no index rebuild.
+            .where(MaterialORM.status != MaterialStatus.ARCHIVED)
             .order_by(dist)
             .limit(limit)
         )
@@ -482,7 +526,14 @@ class MaterialRepositoryImpl:
                 chunk_alias.token_count,
             )
             .join(chunk_alias, chunk_alias.id == BM25TermORM.chunk_id)
-            .where(BM25TermORM.word_id.in_(word_ids))
+            # Mirror the dense-path filter (R-archive): archived materials
+            # are excluded here too. See search_chunks_by_vector for the
+            # rationale + state-machine reference.
+            .join(MaterialORM, MaterialORM.id == chunk_alias.material_id)
+            .where(
+                BM25TermORM.word_id.in_(word_ids),
+                MaterialORM.status != MaterialStatus.ARCHIVED,
+            )
         )
         if material_ids:
             stmt = stmt.where(chunk_alias.material_id.in_(material_ids))
@@ -543,10 +594,18 @@ class MaterialRepositoryImpl:
                     material_id=entry["material_id"],
                     ordinal=entry["ordinal"],
                     content_md=entry["content_md"],
-                    # BM25 higher = better; the HybridRetriever (Phase C4)
-                    # normalises to a "score" field so the RRF fusion can
-                    # rank-merge. We expose it as a positive distance proxy.
-                    distance=1.0 / (1.0 + entry["score"]),
+                    # BM25 score goes in ``bm25_score`` (the semantic home),
+                    # NOT in ``distance`` — that's reserved for cosine
+                    # distance from the dense ANN path. We previously stuffed
+                    # the score into ``distance`` as `1/(1+score)` which
+                    # broke the route's per-path stats: `_summarise_stats`
+                    # could not tell BM25-only chunks apart from dense-only
+                    # ones because both had ``distance`` set. Result:
+                    # ``bm25_recall_count`` silently reported 0 even when
+                    # BM25 fired — a fail-soft lie, same shape as the rerank
+                    # silent degrade (Phase C / R-archive follow-up).
+                    bm25_score=float(entry["score"]),
+                    distance=None,
                 )
             )
         return out
@@ -566,6 +625,29 @@ class MaterialRepositoryImpl:
             "bm25_terms": int(bm25_count or 0),
             "word_dictionary": int(word_count or 0),
         }
+
+    async def count_archived_materials(
+        self,
+        material_ids: list[uuid.UUID] | None = None,
+    ) -> int:
+        """Count ``ARCHIVED`` materials within ``material_ids`` (or whole
+        corpus if ``None``).
+
+        Drives the retrieval route's ``archived_materials_in_scope`` stat
+        — the upper bound on how many candidates the R-archive SQL filter
+        is excluding. Useful for operators to verify the archive behaviour
+        is alive (e.g. after a corpus cleanup pass) without running a
+        targeted query against each archived material. Cheap: single
+        ``COUNT(*)`` on a small ``materials`` table with an indexed
+        ``status`` column (see ``MaterialORM.status`` SAEnum index).
+        """
+        stmt = select(func.count(MaterialORM.id)).where(
+            MaterialORM.status == MaterialStatus.ARCHIVED
+        )
+        if material_ids:
+            stmt = stmt.where(MaterialORM.id.in_(material_ids))
+        result = (await self._session.execute(stmt)).scalar_one()
+        return int(result or 0)
 
 
 class DirectoryRepositoryImpl:

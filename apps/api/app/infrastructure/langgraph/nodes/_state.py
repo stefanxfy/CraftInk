@@ -49,6 +49,12 @@ K_WEB_SEARCH_ENABLED = "web_search_enabled"
 # ReAct 分段生成开关 (True=逐段生成+流式推送, False=一次性整篇)。
 K_PARAGRAPH_MODE = "paragraph_mode"
 K_SELECTED_MATERIAL_IDS = "selected_material_ids"
+# Phase C / C6 (migration 0029): retrieval mode for the task. True
+# (default) → seed_retrieve ships the full selected-material corpus into
+# the first HumanMessage and the runner returns the no-op note. False →
+# the runner uses HybridRetriever on every retrieval_queries tool call.
+# Default True keeps pre-C6 checkpoints bit-identical.
+K_FULL_INJECT = "full_inject"
 K_REWORK_SUGGESTION = "rework_suggestion"
 K_REWORK_BASE_PARAGRAPHS = "rework_base_paragraphs"
 # Task-level long-term memory (历次用户纠正 + AI 反思沉淀), seeded by
@@ -486,6 +492,7 @@ __all__ = [
     "K_WEB_SEARCH_ENABLED",
     "K_PARAGRAPH_MODE",
     "K_SELECTED_MATERIAL_IDS",
+    "K_FULL_INJECT",
     "K_TASK_STATUS",
     "K_RETRIEVED_CHUNKS",
     "K_WEB_RESULTS",

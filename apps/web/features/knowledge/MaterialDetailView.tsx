@@ -17,13 +17,16 @@ import {
   message,
 } from 'antd';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { useMemo } from 'react';
 
 import { ApiError } from '../../lib/api/client';
 import {
   useArchiveMaterial,
+  useDeleteMaterial,
   useMaterialChunks,
   useMaterialDetail,
+  useRestoreMaterial,
   useRetryMaterial,
 } from '../../lib/api/hooks';
 import { useUiStore } from '../../stores/ui';
@@ -36,9 +39,12 @@ interface MaterialDetailViewProps {
 
 export function MaterialDetailView({ materialId }: MaterialDetailViewProps) {
   const confirmDestructive = useUiStore((s) => s.confirmDestructive);
+  const router = useRouter();
   const detailQuery = useMaterialDetail(materialId);
   const chunksQuery = useMaterialChunks(materialId);
   const archive = useArchiveMaterial();
+  const restore = useRestoreMaterial();
+  const deleteMaterial = useDeleteMaterial();
   const retry = useRetryMaterial();
 
   const material = detailQuery.data;
@@ -136,6 +142,50 @@ export function MaterialDetailView({ materialId }: MaterialDetailViewProps) {
                 >
                   归档
                 </Button>
+              )}
+              {material.status === 'ARCHIVED' && (
+                <>
+                  <Button
+                    loading={restore.isPending}
+                    onClick={async () => {
+                      try {
+                        await restore.mutateAsync(material.id);
+                        message.success('已恢复');
+                      } catch (err) {
+                        message.error(
+                          err instanceof ApiError ? err.message : String(err),
+                        );
+                      }
+                    }}
+                  >
+                    恢复
+                  </Button>
+                  <Button
+                    danger
+                    loading={deleteMaterial.isPending}
+                    onClick={() =>
+                      confirmDestructive(
+                        material.id,
+                        `删除素材「${material.name}」?将永久删除素材、分片、向量,操作不可撤销。`,
+                        async () => {
+                          try {
+                            await deleteMaterial.mutateAsync(material.id);
+                            message.success('已删除');
+                            router.push('/knowledge');
+                          } catch (err) {
+                            message.error(
+                              err instanceof ApiError
+                                ? err.message
+                                : String(err),
+                            );
+                          }
+                        },
+                      )
+                    }
+                  >
+                    删除
+                  </Button>
+                </>
               )}
             </Space>
           </Space>
