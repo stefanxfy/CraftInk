@@ -19,6 +19,7 @@ from typing import Optional
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     Column,
     DateTime,
@@ -241,6 +242,15 @@ class MaterialChunkORM(SQLModel, table=True):
     ordinal: int = Field(sa_column=Column(Integer, nullable=False))
     content_md: str = Field(sa_column=Column(Text, nullable=False))
     token_count: int = Field(sa_column=Column(Integer, nullable=False, default=0))
+    chunk_metadata: dict = Field(
+        default_factory=dict,
+        sa_column=Column(
+            "chunk_metadata",
+            JSON().with_variant(JSONB(), "postgresql"),
+            nullable=False,
+            server_default=text("'{}'"),
+        ),
+    )
     created_at: datetime = Field(
         default_factory=_utc_now,
         sa_column=Column(DateTime(timezone=True), server_default=func.now()),
@@ -256,14 +266,71 @@ class MaterialEmbeddingORM(SQLModel, table=True):
         sa_column=Column(UUID(as_uuid=True), primary_key=True),
     )
     chunk_id: uuid.UUID = Field(
-        sa_column=Column(UUID(as_uuid=True), ForeignKey("material_chunks.id"), nullable=False)
+        sa_column=Column(
+            UUID(as_uuid=True),
+            ForeignKey("material_chunks.id", ondelete="CASCADE"),
+            nullable=False,
+        )
     )
-    embedding: list[float] = Field(sa_column=Column(Vector(256), nullable=False))
+    embedding_v1024: list[float] = Field(
+        sa_column=Column(Vector(1024), nullable=False),
+    )
     model_name: str = Field(sa_column=Column(String(120), nullable=False))
     created_at: datetime = Field(
         default_factory=_utc_now,
         sa_column=Column(DateTime(timezone=True), server_default=func.now()),
     )
+
+
+class WordDictionaryORM(SQLModel, table=True):
+    """jieba BM25 word dictionary (see docs/knowledge-base-rag-tech-selection.md §4.3.4).
+
+    One row per unique token seen across the corpus. ``df`` is the chunk
+    cardinality (number of chunks containing the word) — maintained by
+    application code in ``KnowledgeRepository.add_bm25_terms`` /
+    ``delete_chunks_for_material`` (see §4.3.5 — explicit transaction-time
+    updates, NOT lazy COUNT() at query time). Created in migration 0026.
+    """
+
+    __tablename__ = "word_dictionary"
+
+    word_id: int = Field(
+        sa_column=Column(
+            Integer().with_variant(BigInteger(), "postgresql"),
+            primary_key=True,
+            autoincrement=True,
+        ),
+    )
+    word_text: str = Field(sa_column=Column(Text, nullable=False, unique=True))
+    df: int = Field(sa_column=Column(Integer, nullable=False, server_default=text("0")))
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+
+
+class BM25TermORM(SQLModel, table=True):
+    """jieba BM25 inverted index (see docs/knowledge-base-rag-tech-selection.md §4.3.4).
+
+    One row per (word_id, chunk_id) pair with the term frequency in that
+    chunk. Composite PK enforces uniqueness. Foreign keys cascade so
+    deleting a chunk or a word cleans up the index automatically. Created
+    in migration 0026.
+    """
+
+    __tablename__ = "bm25_terms"
+
+    word_id: int = Field(
+        sa_column=Column(
+            Integer().with_variant(BigInteger(), "postgresql"),
+            ForeignKey("word_dictionary.word_id", ondelete="CASCADE"),
+            primary_key=True,
+        ),
+    )
+    chunk_id: uuid.UUID = Field(
+        sa_column=Column(UUID(as_uuid=True), ForeignKey("material_chunks.id", ondelete="CASCADE"), primary_key=True),
+    )
+    tf: int = Field(sa_column=Column(Integer, nullable=False))
 
 
 class WebSourceORM(SQLModel, table=True):
@@ -604,6 +671,15 @@ class ArticleTaskORM(SQLModel, table=True):
     # writing_style 的注入方式。nullable 无 server_default: 空/NULL = 无额外
     # 指引, prompt builder 省略该段; 旧行读回 None → "" 即 no-op。
     writing_guidance: Optional[str] = Field(default=None, sa_column=Column(Text, nullable=True))
+    # Phase C / C6 (migration 0029): when True (default, current behaviour)
+    # ``seed_retrieve`` full-fetches every selected-material chunk into the
+    # first HumanMessage and the retrieval runner returns the no-op note.
+    # When False the runner uses ``HybridRetriever`` (dense + BM25 → RRF →
+    # BgeReranker) to fetch fresh chunks on demand. Selection doc §6.10.
+    full_inject: bool = Field(
+        default=True,
+        sa_column=Column(Boolean, nullable=False, server_default=text("true")),
+    )
     created_by: uuid.UUID = Field(sa_column=Column(UUID(as_uuid=True), nullable=False, index=True))
     created_at: datetime = Field(
         default_factory=_utc_now,
@@ -1035,6 +1111,8 @@ __all__ = [
     "MaterialORM",
     "MaterialChunkORM",
     "MaterialEmbeddingORM",
+    "WordDictionaryORM",
+    "BM25TermORM",
     "WebSourceORM",
     "LlmProviderConfigORM",
     "ArticleTaskORM",

@@ -15,6 +15,7 @@ from app.adapters.http.routes.platform_credentials import router as platform_cre
 from app.adapters.http.routes.publish import router as publish_router
 from app.adapters.http.routes.web_search_providers import router as web_search_router
 from app.adapters.http.routes.prompts import router as prompts_router
+from app.adapters.http.routes.retrieval import router as retrieval_router
 from app.adapters.http.routes.reviews import router as reviews_router
 from app.adapters.http.routes.styles import router as styles_router
 from app.adapters.http.routes.tasks import router as tasks_router
@@ -45,4 +46,10 @@ def build_api_router() -> APIRouter:
     router.include_router(events_router, tags=["events"])
     router.include_router(images_router, prefix="/images", tags=["images"])
     router.include_router(image_styles_router, prefix="/image-styles", tags=["image-styles"])
+    # Phase C standalone retrieval endpoint — exposes the production
+    # HybridRetriever over HTTP so R3/R4 callers (and the e2e test
+    # script) can hit the recall layer without standing up the full
+    # LangGraph state machine. See routes/retrieval.py for the
+    # rationale.
+    router.include_router(retrieval_router, prefix="/retrieval", tags=["retrieval"])
     return router

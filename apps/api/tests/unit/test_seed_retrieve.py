@@ -20,6 +20,7 @@ import pytest
 from app.adapters.persistence.knowledge_repository import MaterialRepositoryImpl
 from app.domain.knowledge.material import MaterialChunk
 from app.infrastructure.langgraph.nodes._state import (
+    K_FULL_INJECT,
     K_MESSAGES,
     K_SELECTED_MATERIAL_IDS,
     K_TOPIC,
@@ -300,3 +301,172 @@ async def test_seed_retrieve_empty_kb_still_wrapped(ctx, monkeypatch):
     assert msg.content.startswith("<kb>\n")
     assert msg.content.rstrip().endswith("</kb>")
     assert "无素材片段" in msg.content
+
+
+# -------- M7 overlap dedup (2026-08-04) --------
+
+
+async def test_render_dedups_overlap_between_adjacent_chunks(ctx, monkeypatch):
+    """Chunk N+1's head (== chunk N's tail, the M7 sentence overlap) is
+    stripped so the full-joined seed corpus doesn't repeat the overlapping
+    sentences. The overlap string is > 40 chars to clear the dedup floor."""
+    mid = uuid.uuid4()
+    overlap = "这是一段足够长的重叠句子内容专门用来触发去重逻辑的最小阈值要求超过四十个字符才能被识别。"
+    chunks = [
+        _chunk(mid, 0, f"开头内容甲。{overlap}"),
+        _chunk(mid, 1, f"{overlap}接续的新内容乙。"),
+    ]
+    _patch_get_chunks(monkeypatch, {mid: [chunks]})
+
+    content = await _run(
+        {K_TOPIC: "t", K_USE_KNOWLEDGE_BASE: True, K_SELECTED_MATERIAL_IDS: [mid]},
+        ctx,
+    )
+    # The overlap sentence appears once (kept in chunk 0, stripped from chunk 1).
+    assert content.count(overlap) == 1, "overlap leaked — rendered twice"
+    # The new tail of chunk 1 survives the dedup.
+    assert "接续的新内容乙。" in content
+
+
+async def test_render_keeps_cross_material_prefix_verbatim(ctx, monkeypatch):
+    """Different materials never overlap — even when two chunks share an
+    identical >40-char prefix, both are kept verbatim (dedup is scoped to
+    same-material consecutive ordinals only)."""
+    m1, m2 = uuid.uuid4(), uuid.uuid4()
+    shared = "一段共有的较长文本内容专门用来验证跨素材之间不会被错误去重的边界情况需超过四十字符阈值。"
+    _patch_get_chunks(
+        monkeypatch,
+        {
+            m1: [[_chunk(m1, 0, f"{shared}甲")]],
+            m2: [[_chunk(m2, 0, f"{shared}乙")]],
+        },
+    )
+
+    content = await _run(
+        {K_TOPIC: "t", K_USE_KNOWLEDGE_BASE: True, K_SELECTED_MATERIAL_IDS: [m1, m2]},
+        ctx,
+    )
+    # Cross-material → both copies kept (no false dedup).
+    assert content.count(shared) == 2
+
+
+# -------- Phase C / C6 — full_inject 分流 --------
+
+
+async def test_full_inject_false_skips_full_fetch(ctx, monkeypatch):
+    """full_inject=False → get_chunks is NEVER called (the runner will use
+    HybridRetriever on demand). Only the topic is shipped as the seed."""
+    mid = uuid.uuid4()
+    calls = _patch_get_chunks(monkeypatch, {mid: [[_chunk(mid, 0, "正文片段")]]})
+
+    content = await _run(
+        {
+            K_TOPIC: "R3 主题检索",
+            K_USE_KNOWLEDGE_BASE: True,
+            K_SELECTED_MATERIAL_IDS: [mid],
+            K_FULL_INJECT: False,
+        },
+        ctx,
+    )
+
+    # The full fetch was skipped entirely.
+    assert calls == []
+    # The seed is topic-only (no <kb> wrapper, no chunk content).
+    assert content == "主题：R3 主题检索"
+    assert "<kb>" not in content
+    assert "正文片段" not in content
+
+
+async def test_full_inject_false_seed_carries_full_inject_marker(ctx, monkeypatch):
+    """full_inject=False seed HumanMessage carries ``full_inject=False`` in
+    additional_kwargs so observability / future audit hooks can spot it."""
+    result = await seed_retrieve(
+        {
+            K_TOPIC: "t",
+            K_USE_KNOWLEDGE_BASE: True,
+            K_SELECTED_MATERIAL_IDS: [uuid.uuid4()],
+            K_FULL_INJECT: False,
+        },
+        ctx=ctx,
+    )
+    msg = result[K_MESSAGES][0]
+    assert msg.additional_kwargs.get("full_inject") is False
+    assert msg.additional_kwargs.get("source") == "topic_seed"
+
+
+async def test_full_inject_default_is_true_preserves_legacy_behavior(ctx, monkeypatch):
+    """No ``K_FULL_INJECT`` in state → default True, full fetch runs
+    (legacy behaviour preserved post-migration)."""
+    mid = uuid.uuid4()
+    calls = _patch_get_chunks(monkeypatch, {mid: [[_chunk(mid, 0, "正文片段")]]})
+
+    state = {
+        K_TOPIC: "t",
+        K_USE_KNOWLEDGE_BASE: True,
+        K_SELECTED_MATERIAL_IDS: [mid],
+        # K_FULL_INJECT deliberately omitted
+    }
+    content = await _run(state, ctx)
+
+    assert calls == [(mid, 500, 0)]  # full fetch happened
+    assert "正文片段" in content
+    assert "<kb>" in content
+
+
+async def test_full_inject_false_with_empty_scope_emits_topic_seed(ctx, monkeypatch):
+    """full_inject=False + empty selected_material_ids → topic-only seed
+    (no error, no whole-corpus fallback — strict scope honoured)."""
+    calls = _patch_get_chunks(monkeypatch, {})
+
+    content = await _run(
+        {
+            K_TOPIC: "t",
+            K_USE_KNOWLEDGE_BASE: True,
+            K_SELECTED_MATERIAL_IDS: [],
+            K_FULL_INJECT: False,
+        },
+        ctx,
+    )
+
+    assert calls == []
+    assert content == "主题：t"
+
+
+async def test_full_inject_false_with_use_kb_false_emits_topic_seed(ctx, monkeypatch):
+    """full_inject=False AND use_kb=False → topic-only seed (KB disabled
+    means nothing to inject regardless of mode)."""
+    calls = _patch_get_chunks(monkeypatch, {})
+
+    content = await _run(
+        {
+            K_TOPIC: "t",
+            K_USE_KNOWLEDGE_BASE: False,
+            K_SELECTED_MATERIAL_IDS: [uuid.uuid4()],
+            K_FULL_INJECT: False,
+        },
+        ctx,
+    )
+
+    assert calls == []
+    assert content == "主题：t"
+
+
+async def test_full_inject_false_with_empty_topic_still_emits_seed(ctx, monkeypatch):
+    """full_inject=False + empty topic → topic-only seed (empty topic
+    still gets emitted as the seed turn)."""
+    calls = _patch_get_chunks(monkeypatch, {})
+
+    content = await _run(
+        {
+            K_TOPIC: "",
+            K_USE_KNOWLEDGE_BASE: True,
+            K_SELECTED_MATERIAL_IDS: [uuid.uuid4()],
+            K_FULL_INJECT: False,
+        },
+        ctx,
+    )
+
+    # The pre-existing early-return on empty topic still applies — get_chunks
+    # is NOT called for empty topic regardless of full_inject. The seed
+    # emits the topic text (possibly empty).
+    assert calls == []

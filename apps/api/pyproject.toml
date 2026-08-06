@@ -31,6 +31,15 @@ dependencies = [
   "kombu>=5.4.0",
   # LLM / Agent
   "langgraph>=0.2.20",
+  # Postgres checkpointer split out of langgraph 1.x. `checkpoint.py` imports
+  # `AsyncPostgresSaver` from `langgraph.checkpoint.postgres.aio` — that
+  # submodule only ships in the standalone package. Without this pin the
+  # Celery worker crashes at boot with ModuleNotFoundError on
+  # `langgraph.checkpoint.postgres` (2026-08, surfaced when venv bumped to
+  # langgraph 1.2.9 + langgraph-checkpoint 4.1.1). Versioned <5 because the
+  # 5.x line of langgraph-checkpoint-postgres is paired with langgraph 2.x,
+  # which we don't track yet.
+  "langgraph-checkpoint-postgres>=3.1,<4",
   "langchain-core>=0.3.0",
   "langchain-openai>=0.2.0",
   "langchain-anthropic>=0.2.0",
@@ -55,6 +64,34 @@ dependencies = [
   "passlib[bcrypt]>=1.7.4",
   "msgpack>=1.1.0",
   "langchain-tavily>=0.2.18",
+  # Object storage (MinIO/S3). Direct dep — app.infrastructure.storage.client
+  # imports botocore.client/session/exceptions directly. Was undeclared and
+  # survived only as a transitive leftover, which uv sync silently pruned
+  # when transformers 5.x → 4.x re-resolved the dep tree (2026-08). Don't
+  # remove this without also removing the storage client.
+  "botocore>=1.34.0",
+  # transformers MUST stay on 4.x while we depend on FlagEmbedding's
+  # FlagReranker: FlagEmbedding 1.4.0 (latest as of 2026-08) calls
+  # ``tokenizer.prepare_for_model(...)``, which transformers 5.x removed
+  # from XLMRobertaTokenizer → bge-reranker-v2-m3 raises AttributeError
+  # on every compute_scores → HybridRetriever.rerank silently degrades
+  # (R5) and the recall pipeline loses its rerank stage. The project's
+  # only direct transformers use is AutoTokenizer.from_pretrained +
+  # .encode() (app/adapters/knowledge/tokenizer.py), which is stable
+  # since transformers 3.x, so 4.x costs nothing here. Re-evaluate when
+  # FlagEmbedding ships a transformers-5.x-compatible release.
+  "transformers>=4.46,<5",
+  "tree-sitter>=0.21",
+  "tree-sitter-python>=0.25.0",
+  "tree-sitter-typescript>=0.23.2",
+  "tree-sitter-javascript>=0.25.0",
+  "tree-sitter-go>=0.25.0",
+  "tree-sitter-rust>=0.24.2",
+  "tree-sitter-java>=0.23.5",
+  "flagembedding>=1.4.0",
+  "torch>=2.13.0",
+  "markitdown[pdf]>=0.1.7",
+  "jieba>=0.42.1",
 ]
 
 [project.optional-dependencies]
@@ -112,4 +149,10 @@ markers = [
   "integration: integration tests requiring external services",
   "e2e: end-to-end tests",
   "unit: unit tests",
+  "slow: real end-to-end round-trips (PDF generation, model loads). Skip with -m 'not slow' on fast feedback loops",
+]
+
+[dependency-groups]
+dev = [
+    "reportlab>=5.0.0",
 ]

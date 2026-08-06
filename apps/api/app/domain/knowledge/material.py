@@ -29,9 +29,9 @@ class MaterialStatus(str, Enum):
 
 MATERIAL_TRANSITIONS = {
     "IMPORTING": frozenset({"READY", "FAILED"}),
-    "READY": frozenset({"FAILED", "ARCHIVED"}),
+    "READY": frozenset({"FAILED", "ARCHIVED", "IMPORTING"}),
     "FAILED": frozenset({"IMPORTING", "ARCHIVED"}),
-    "ARCHIVED": frozenset(),
+    "ARCHIVED": frozenset({"READY"}),  # restored via Material.restore()
 }
 
 
@@ -53,12 +53,15 @@ class MaterialChunk(AggregateRoot):
     ordinal: int = 0
     content_md: str = ""
     token_count: int = 0
+    chunk_metadata: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.ordinal < 0:
             raise ValidationError("ordinal must be >= 0")
         if self.token_count < 0:
             raise ValidationError("token_count must be >= 0")
+        if not isinstance(self.chunk_metadata, dict):
+            raise ValidationError("chunk_metadata must be a dict")
 
 
 @dataclass
@@ -91,6 +94,26 @@ class Material(AggregateRoot):
 
     def archive(self) -> None:
         self._transition("ARCHIVED")
+
+    def restore(self) -> None:
+        """ARCHIVED → READY.
+
+        Reverses archive(): flips status back to READY without touching
+        chunks/embeddings/bm25_terms (they're preserved on disk), so the
+        next retrieval will surface this material again automatically.
+        No reimport; no retry_count bump.
+
+        Guarded to ARCHIVED only — without this check, the state machine's
+        general rule (e.g. IMPORTING→READY) would let restore() be called
+        from non-archived states, which would mask operator intent ("I want
+        to unarchive this, not just mark it ready").
+        """
+        if self.status != "ARCHIVED":
+            raise IllegalStateTransition(
+                f"restore only allowed on ARCHIVED materials",
+                details={"from": self.status, "to": "READY", "allowed": ["ARCHIVED"]},
+            )
+        self._transition("READY")
 
     def retry_import(self) -> None:
         if self.status != "FAILED":

@@ -13,7 +13,8 @@ from pathlib import Path
 import pytest
 
 # Make the api package importable from any cwd.
-ROOT = Path(__file__).resolve().parents[2]
+# parents[0]=tests/, parents[1]=apps/api/ — that's where the `app` package lives.
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 # Sane defaults for unit tests (so settings.py doesn't blow up on import).

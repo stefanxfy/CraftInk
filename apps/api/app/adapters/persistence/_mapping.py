@@ -47,6 +47,11 @@ def task_from_orm(row) -> ArticleTask:
         score_threshold_pass=row.score_threshold_pass,
         paragraph_mode=row.paragraph_mode,
         writing_guidance=row.writing_guidance or "",
+        # Phase C / C6: full_inject was added in migration 0029 with a
+        # server default of True. Pre-migration rows (or older
+        # in-process caches) won't have the attribute — fallback to
+        # True to preserve current behaviour.
+        full_inject=getattr(row, "full_inject", True),
         created_by=row.created_by,
     )
 

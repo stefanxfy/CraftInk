@@ -23,6 +23,12 @@ from app.domain.shared.errors import ConflictError, NotFoundError
 
 
 class _FakeSession:
+    def __init__(self) -> None:
+        self.added: list = []
+
+    def add(self, obj) -> None:
+        self.added.append(obj)
+
     async def flush(self) -> None:
         pass
 
@@ -42,6 +48,11 @@ class _FakeRepo:
 
     async def add_chunk(self, chunk) -> None:
         pass
+
+    async def add_bm25_terms(self, chunk_id: uuid.UUID, tokens: list[str]) -> int:
+        # Phase B BM25 path — retry tests don't assert on inverted-index
+        # content; record-and-forget keeps the handler call legal.
+        return 0
 
     async def chunk_count(self, material_id: uuid.UUID) -> int:
         return 0

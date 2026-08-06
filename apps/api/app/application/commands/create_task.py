@@ -40,6 +40,11 @@ class CreateTaskCommand:
     created_by: uuid.UUID
     paragraph_mode: bool = False
     writing_guidance: str = ""
+    # Phase C / C6: retrieval mode. True = seed_retrieve ships the full
+    # selected-material corpus into the first HumanMessage (current
+    # behaviour, default). False = the runner uses HybridRetriever on
+    # each retrieval_queries tool call (required for R2 / R3).
+    full_inject: bool = True
 
 
 class CreateTaskHandler:
@@ -106,6 +111,7 @@ class CreateTaskHandler:
             llm_provider_config_id=cmd.llm_provider_config_id,
             paragraph_mode=cmd.paragraph_mode,
             writing_guidance=cmd.writing_guidance,
+            full_inject=cmd.full_inject,
             created_by=cmd.created_by,
             status="QUEUED",
         )

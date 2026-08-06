@@ -27,7 +27,7 @@ from app.adapters.persistence.knowledge_repository import (
     DirectoryRepositoryImpl,
     MaterialRepositoryImpl,
 )
-from app.domain.knowledge.material import Directory, Material, MaterialChunk
+from app.domain.knowledge.material import Directory, Material, MaterialChunk, MaterialStatus
 
 
 # -------- fake ORM rows --------
@@ -79,6 +79,7 @@ def _fake_chunk_orm(
     row.ordinal = ordinal
     row.content_md = content_md
     row.token_count = token_count
+    row.chunk_metadata = {}
     row.created_at = datetime.now(timezone.utc)
     return row
 
@@ -239,13 +240,118 @@ async def test_update_writes_all_mutable_fields():
 
 
 async def test_delete_executes_delete_statement():
+    # Back-compat contract: delete(material_id) without require_status kwarg
+    # preserves the pre-2026-08-04 single-arg behavior for transfer_article.py.
+    # get() returns the row; delete_chunks_for_material reads [] (early return);
+    # then materials DELETE fires.
+    row = _fake_material_orm()
+    session = _FakeSession(execute_results=[row, [], None])
+    repo = MaterialRepositoryImpl(session)
+    result = await repo.delete(row.id)
+    assert result is True
+    assert len(session.executed_stmts) >= 1
+    stmt = session.executed_stmts[-1]
+    assert "DELETE" in str(stmt).upper() or hasattr(stmt, "table")
+
+
+# -------- delete() with status guard (2026-08-04) --------
+
+
+async def test_delete_archived_calls_chunks_cleanup_then_material_orm():
+    """delete() must call delete_chunks_for_material BEFORE the materials DELETE,
+    so FK CASCADE clears material_embeddings + bm25_terms atomically and
+    material_chunks.material_id NO ACTION never fires.
+    """
+    material_id = uuid.uuid4()
+    row = _fake_material_orm(id=material_id, status=MaterialStatus.ARCHIVED.value)
+    # execute() pop order: get() → 1 result; delete_chunks_for_material reads
+    # chunk_ids (1 result, [] → early-return 0); then materials DELETE (no result).
+    session = _FakeSession(execute_results=[row, [], None])
+    repo = MaterialRepositoryImpl(session)
+
+    result = await repo.delete(material_id, require_status=MaterialStatus.ARCHIVED)
+
+    assert result is True
+    # At least one DELETE-stmt executed for chunks + one for materials
+    delete_stmts = [
+        s for s in session.executed_stmts
+        if "DELETE" in str(s).upper() or hasattr(s, "table")
+    ]
+    assert len(delete_stmts) >= 1
+
+
+async def test_delete_without_require_status_succeeds_for_any_status():
+    """No-status-check path = back-compat for transfer_article.py:132."""
+    row = _fake_material_orm(status=MaterialStatus.READY.value)
+    session = _FakeSession(execute_results=[row, [], None])
+    repo = MaterialRepositoryImpl(session)
+
+    result = await repo.delete(row.id)  # no require_status kwarg
+
+    assert result is True
+
+
+async def test_delete_ready_with_require_status_raises_value_error():
+    """READY + require_status=ARCHIVED → ValueError, NO SQL DELETE issued."""
+    row = _fake_material_orm(status=MaterialStatus.READY.value)
+    session = _FakeSession(execute_results=[row])
+    repo = MaterialRepositoryImpl(session)
+
+    with pytest.raises(ValueError) as exc_info:
+        await repo.delete(row.id, require_status=MaterialStatus.ARCHIVED)
+
+    assert "READY" in str(exc_info.value)
+    assert "ARCHIVED" in str(exc_info.value)
+    # NO DELETE statements should have been issued (only the get() SELECT)
+    delete_stmts = [
+        s for s in session.executed_stmts
+        if "DELETE" in str(s).upper() or hasattr(s, "table")
+    ]
+    assert delete_stmts == []
+
+
+async def test_delete_importing_with_require_status_raises_value_error():
+    """IMPORTING + require_status=ARCHIVED → ValueError, NO DELETE issued."""
+    row = _fake_material_orm(status=MaterialStatus.IMPORTING.value)
+    session = _FakeSession(execute_results=[row])
+    repo = MaterialRepositoryImpl(session)
+
+    with pytest.raises(ValueError):
+        await repo.delete(row.id, require_status=MaterialStatus.ARCHIVED)
+
+    delete_stmts = [
+        s for s in session.executed_stmts
+        if "DELETE" in str(s).upper() or hasattr(s, "table")
+    ]
+    assert delete_stmts == []
+
+
+async def test_delete_missing_returns_false_no_sql():
+    """Not-found ID → return False; get() SELECT is the only call, no DELETE."""
     session = _FakeSession(execute_results=[None])
     repo = MaterialRepositoryImpl(session)
-    await repo.delete(uuid.uuid4())
-    assert len(session.executed_stmts) == 1
-    # Verify the statement is a DELETE on materials (it is a sqlalchemy delete()).
-    stmt = session.executed_stmts[0]
-    assert "DELETE" in str(stmt).upper() or hasattr(stmt, "table")
+
+    result = await repo.delete(uuid.uuid4(), require_status=MaterialStatus.ARCHIVED)
+
+    assert result is False
+    delete_stmts = [
+        s for s in session.executed_stmts
+        if "DELETE" in str(s).upper() or hasattr(s, "table")
+    ]
+    assert delete_stmts == []
+
+
+async def test_delete_archived_with_zero_chunks_succeeds():
+    """Archive-then-clear-chunks scenario: 0 chunks → delete still 200."""
+    material_id = uuid.uuid4()
+    row = _fake_material_orm(id=material_id, status=MaterialStatus.ARCHIVED.value)
+    # get() returns row; delete_chunks_for_material gets [] → early return 0
+    session = _FakeSession(execute_results=[row, [], None])
+    repo = MaterialRepositoryImpl(session)
+
+    result = await repo.delete(material_id, require_status=MaterialStatus.ARCHIVED)
+
+    assert result is True
 
 
 # -------- list_in_directory / search_by_keyword --------
@@ -405,7 +511,7 @@ async def test_search_chunks_by_vector_no_scope_returns_topk():
     session = _FakeSession(execute_results=[[], []])
     repo = MaterialRepositoryImpl(session)
     result = await repo.search_chunks_by_vector(
-        [0.0] * 256, material_ids=None, limit=5
+        [0.0] * 1024, material_ids=None, limit=5
     )
     assert result == []
 
@@ -429,7 +535,7 @@ async def test_search_chunks_by_vector_with_material_ids_does_not_raise():
 
     # Must not raise.
     result = await repo.search_chunks_by_vector(
-        [0.0] * 256, material_ids=[material_a], limit=5
+        [0.0] * 1024, material_ids=[material_a], limit=5
     )
     assert isinstance(result, list)
 
@@ -443,7 +549,7 @@ async def test_search_chunks_by_vector_with_material_ids_joins_material_chunks()
     repo = MaterialRepositoryImpl(session)
 
     await repo.search_chunks_by_vector(
-        [0.0] * 256, material_ids=[material_a], limit=5
+        [0.0] * 1024, material_ids=[material_a], limit=5
     )
 
     # The ANN select was the first execute(); pull its stmt and compile.
@@ -459,6 +565,99 @@ async def test_search_chunks_by_vector_with_material_ids_joins_material_chunks()
         f"expected JOIN/subquery against material_chunks; "
         f"got SQL: {compiled_sql!r}"
     )
+
+
+async def test_search_chunks_by_vector_excludes_archived_materials():
+    """R-archive: the dense recall SQL must JOIN materials and exclude
+    rows where ``material.status = 'ARCHIVED'``. Verified at the compiled
+    SQL level so a future regression that drops the filter surfaces here
+    without needing a live PG run."""
+    session = _FakeSession(execute_results=[[], []])
+    repo = MaterialRepositoryImpl(session)
+
+    await repo.search_chunks_by_vector([0.0] * 1024, material_ids=None, limit=5)
+
+    ann_stmt = session.executed_stmts[0]
+    compiled_sql = str(ann_stmt.compile(compile_kwargs={"literal_binds": True}))
+    # Must JOIN the materials table to read status.
+    assert "materials" in compiled_sql, (
+        f"expected JOIN against materials for status filter; "
+        f"got SQL: {compiled_sql!r}"
+    )
+    # Must exclude ARCHIVED. SQLAlchemy renders `MaterialStatus.ARCHIVED`
+    # via the column's SAEnum, so we look for the literal value.
+    assert "ARCHIVED" in compiled_sql, (
+        f"expected ARCHIVED status to be excluded; "
+        f"got SQL: {compiled_sql!r}"
+    )
+
+
+async def test_search_bm25_excludes_archived_materials():
+    """R-archive (BM25 path): same contract as the dense path — archived
+    materials must be filtered at the SQL level so BM25 doesn't surface
+    their chunks via the inverted index either."""
+    # search_bm25 fires multiple executes: word lookup → bm25 row pull →
+    # avgdl aggregate. First is the word-id lookup; we only need the
+    # main bm25 row pull (second execute) to verify the JOIN+WHERE.
+    word_row = MagicMock()
+    word_row.word_id = 1
+    word_row.df = 5
+    bm25_rows: list = []  # no hits — tests compile path, not hydration
+    session = _FakeSession(execute_results=[[word_row], bm25_rows])
+    repo = MaterialRepositoryImpl(session)
+
+    await repo.search_bm25(
+        ["langgraph", "状态机"], material_ids=None, limit=10
+    )
+
+    # Find the bm25 row pull — it's the SELECT against BM25TermORM +
+    # chunk_alias + MaterialORM with the in_(word_ids) WHERE. Find by
+    # looking for "bm25_terms" in the compiled SQL across all stmts.
+    matched = False
+    for stmt in session.executed_stmts:
+        try:
+            sql = str(stmt.compile(compile_kwargs={"literal_binds": True}))
+        except Exception:
+            continue
+        if "bm25_terms" in sql and "materials" in sql and "ARCHIVED" in sql:
+            matched = True
+            break
+    assert matched, (
+        f"expected bm25 row-pull SQL to JOIN materials and filter ARCHIVED; "
+        f"got statements: {[str(s) for s in session.executed_stmts]!r}"
+    )
+
+
+async def test_count_archived_materials_returns_scalar():
+    """R-archive observability: the route surfaces
+    ``archived_materials_in_scope`` in stats. Verify the repository
+    method returns the scalar count from the COUNT(*) query."""
+    session = _FakeSession(execute_results=[3])
+    repo = MaterialRepositoryImpl(session)
+
+    n = await repo.count_archived_materials()
+    assert n == 3
+    # The executed statement must filter on status='ARCHIVED'.
+    stmt_str = str(session.executed_stmts[0].compile(compile_kwargs={"literal_binds": True}))
+    assert "ARCHIVED" in stmt_str, (
+        f"expected ARCHIVED in WHERE; got: {stmt_str!r}"
+    )
+
+
+async def test_count_archived_materials_with_scope():
+    """When material_ids is given, the count must also constrain to that
+    scope — operators want to know "how many archived are in the active
+    scope", not the corpus-wide count."""
+    material_a, material_b = uuid.uuid4(), uuid.uuid4()
+    session = _FakeSession(execute_results=[1])
+    repo = MaterialRepositoryImpl(session)
+
+    n = await repo.count_archived_materials([material_a, material_b])
+    assert n == 1
+    stmt_str = str(session.executed_stmts[0].compile(compile_kwargs={"literal_binds": True}))
+    assert "ARCHIVED" in stmt_str
+    # The IN clause should appear — SQLAlchemy renders in_() as ``id IN (...)``.
+    assert "IN" in stmt_str.upper()
 
 
 # -------- directory repo --------

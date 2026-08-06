@@ -36,6 +36,7 @@ from app.infrastructure.langgraph.nodes._state import (
     K_CURRENT_ARTICLE_VERSION_ID,
     K_CURRENT_PARAGRAPHS,
     K_DRAFT_VERSION_INDEX,
+    K_FULL_INJECT,
     K_MESSAGES,
     K_PARAGRAPH_MODE,
     K_REWORK_BASE_PARAGRAPHS,
@@ -66,13 +67,47 @@ logger = logging.getLogger(__name__)
 _CHUNK_PAGE_SIZE = 500
 
 
+# M7 overlap is sentence-granular: chunk N+1 begins with the trailing
+# sentences of chunk N. Great for single-chunk retrieval (Phase C), but
+# when ``seed_retrieve`` full-joins every chunk into one seed HumanMessage
+# those overlapping sentences render twice. ``_strip_overlap_prefix``
+# removes the duplicate head so the rendered corpus reads continuously.
+_OVERLAP_STRIP_MIN = 40   # a real sentence overlap is ≥ this many chars
+_OVERLAP_STRIP_MAX = 300  # chunk_overlap=80 bge-m3 tokens ≈ upper bound
+
+
+def _strip_overlap_prefix(prev: str, curr: str) -> str:
+    """If ``curr`` begins with a tail of ``prev`` (the M7 sentence-level
+    overlap), strip that shared prefix so the seed text doesn't repeat the
+    overlapping sentences. Returns ``curr`` unchanged when no clean
+    suffix/prefix match is found.
+
+    Character-level (CJK has no spaces) with a sentence-ish floor so a
+    coincidental short tail (e.g. ``"。`` / ``的``) doesn't trigger a false
+    strip. Scans longest-first so the real (longest) overlap wins.
+    """
+    if not prev or not curr:
+        return curr
+    upper = min(len(prev), len(curr), _OVERLAP_STRIP_MAX)
+    for size in range(upper, _OVERLAP_STRIP_MIN - 1, -1):
+        if prev[-size:] == curr[:size]:
+            return curr[size:].lstrip()
+    return curr
+
+
 def _render_all_chunks_for_seed(chunks: list[MaterialChunk]) -> str:
-    """Render every in-scope chunk verbatim into the seed HumanMessage body.
+    """Render every in-scope chunk into the seed HumanMessage body.
 
     No truncation (user decision: 全取不截断). Each line carries the
     ``material_chunk_id`` verbatim so the model has the chunk anchors as
     context. Article-level material tracking is captured separately via
     ``task.selected_material_ids`` (phase 2 removed per-paragraph citations).
+
+    Overlap dedup (M7): adjacent chunks of the SAME material with
+    consecutive ordinals carry the prior chunk's tail as their head — that
+    head is stripped here (via ``_strip_overlap_prefix``) so the rendered
+    corpus doesn't repeat the overlapping sentences. Cross-material /
+    non-adjacent chunks never overlap and are rendered verbatim.
 
     Caller's responsibility: ensure the rendered text fits the LLM context
     window. Overflow surfaces as a provider 400 (``context_length_exceeded``)
@@ -83,12 +118,24 @@ def _render_all_chunks_for_seed(chunks: list[MaterialChunk]) -> str:
     lines = [
         f"[本次写作范围内的全部素材片段（按 material + ordinal 排序，共 {len(chunks)} 片）]"
     ]
+    prev_text = ""
+    prev_material = None
+    prev_ordinal = -1
     for c in chunks:
-        snippet = (c.content_md or "").strip()
+        raw = (c.content_md or "").strip()
+        if c.material_id == prev_material and c.ordinal == prev_ordinal + 1:
+            snippet = _strip_overlap_prefix(prev_text, raw)
+        else:
+            snippet = raw
         lines.append(
             f"- material_chunk_id={c.id} (material={c.material_id} "
             f"ordinal={c.ordinal}): {snippet}"
         )
+        # Compare against the ORIGINAL (pre-dedup) text: chunk N+2's
+        # overlap comes from N+1's real tail, not its deduped head.
+        prev_text = raw
+        prev_material = c.material_id
+        prev_ordinal = c.ordinal
     return "\n".join(lines)
 
 
@@ -111,13 +158,28 @@ async def seed_retrieve(state: dict[str, Any], *, ctx: NodeContext) -> dict[str,
     empty context note is still emitted so ``generate_draft`` always has a
     user-turn to respond to. An empty ``selected_material_ids`` no longer
     falls back to whole-corpus search (intentional — scope is now strict).
+
+    Phase C / C6 — ``full_inject`` branch
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    When ``task.full_inject is False`` (C6 path), the retrieval runner uses
+    ``HybridRetriever`` on every retrieval_queries tool call. The seed
+    HumanMessage therefore does NOT ship the full corpus — we emit a short
+    topic-only message so the LLM still has a user-turn to anchor on, and
+    the runner handles all retrieval work. This is required for R2 (large
+    projects, GB-scale source) and R3 (topic retrieval across a directory)
+    where stuffing the corpus would exceed the context window.
     """
     topic = str(state.get(K_TOPIC, "") or "")
     use_kb = bool(state.get(K_USE_KNOWLEDGE_BASE, True))
     selected = state.get(K_SELECTED_MATERIAL_IDS) or None
+    # Phase C / C6 — read the task-level retrieval mode (default True so
+    # legacy state checkpoints without this key keep current behaviour).
+    full_inject = bool(state.get(K_FULL_INJECT, True))
 
     chunks: list[MaterialChunk] = []
-    if use_kb and topic.strip() and selected:
+    # full_inject=False → skip the full fetch. The runner (state_graph)
+    # already wired a HybridRetriever that will pull on demand.
+    if use_kb and topic.strip() and selected and full_inject:
         repo = MaterialRepositoryImpl(ctx.session)
         # Paginate each material to exhaustion (mirrors styles.py:351-361).
         # get_chunks already returns rows ordered by ordinal ASC, and we
@@ -143,18 +205,43 @@ async def seed_retrieve(state: dict[str, Any], *, ctx: NodeContext) -> dict[str,
             )
 
     body = _render_all_chunks_for_seed(chunks)
-    content = f"主题：{topic}\n\n{body}"
-    # 给 KB 块打标签：内容包在 <kb>...</kb> 边界内，并用 additional_kwargs
-    # 显式标注这是参考资料而非指令。这样系统提示里"引用材料约定"那一段
-    # 才有可对应的结构化目标，模型也更容易把 KB 与当前 tool schema 区分开。
-    # 不修改 content 内部 KB 文本本身，只做包封 + 元数据。
+    if full_inject and chunks:
+        content = f"主题：{topic}\n\n{body}"
+        # 给 KB 块打标签：内容包在 <kb>...</kb> 边界内，并用 additional_kwargs
+        # 显式标注这是参考资料而非指令。这样系统提示里"引用材料约定"那一段
+        # 才有可对应的结构化目标，模型也更容易把 KB 与当前 tool schema 区分开。
+        # 不修改 content 内部 KB 文本本身，只做包封 + 元数据。
+        wrapped_content = f"<kb>\n{content}\n</kb>"
+        extra_kwargs = {
+            "source": "kb_reference",
+            "is_instruction": False,
+        }
+    elif full_inject:
+        # full_inject=True but no chunks (empty scope / no KB) → empty KB note.
+        content = f"主题：{topic}\n\n{body}"
+        wrapped_content = f"<kb>\n{content}\n</kb>"
+        extra_kwargs = {
+            "source": "kb_reference",
+            "is_instruction": False,
+        }
+    else:
+        # full_inject=False → topic-only seed; the runner handles retrieval.
+        # No <kb> wrapper (no KB shipped); just the topic as the seed turn.
+        wrapped_content = f"主题：{topic}"
+        extra_kwargs = {
+            "source": "topic_seed",
+            "is_instruction": False,
+            "full_inject": False,
+        }
+        logger.info(
+            "seed_retrieve: full_inject=False, skipping full KB fetch; "
+            "runner will use HybridRetriever on demand"
+        )
+
     messages = [
         HumanMessage(
-            content=f"<kb>\n{content}\n</kb>",
-            additional_kwargs={
-                "source": "kb_reference",
-                "is_instruction": False,
-            },
+            content=wrapped_content,
+            additional_kwargs=extra_kwargs,
         ),
     ]
     # 返工：附上上一版正文作为改写基础（不包 <kb>——它是要改进的对象，
